@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synthetic regression tests. All flash/filesystem/remote commands are mocks."""
+"""Synthetic regression tests and opt-in-by-availability real filesystem integration."""
 import errno, hashlib, io, os, pathlib, pty, select, shutil, struct, subprocess, sys, tarfile, tempfile, time, unittest, zipfile
 import rom_inspect as ri
 BASE=pathlib.Path(__file__).resolve().parent
@@ -22,7 +22,7 @@ def image(path,root_mib=8):
             s=bytearray(1024); struct.pack_into('<I',s,4,n*512//4096); struct.pack_into('<I',s,24,2); s[56:58]=b'\x53\xef'; s[120:120+len(label)]=label; f.seek(start*512+1024); f.write(s)
 
 MOCK=r'''#!/usr/bin/env python3
-import os,sys,pathlib,shutil,struct
+import os,sys,pathlib,shutil,struct,subprocess
 n=pathlib.Path(sys.argv[0]).name; a=sys.argv[1:]; e=os.environ
 with open(e['MOCK_LOG'],'a') as f:f.write(n+' '+ ' '.join(a)+'\n')
 if n=='fastboot':
@@ -47,20 +47,32 @@ if n=='resize2fs':
  with open(p,'r+b') as f:f.seek(1028);f.write(struct.pack('<I',blocks));f.truncate(blocks*4096)
  print('MOCK resized',blocks);sys.exit(0)
 if n=='guestfish':
- p=pathlib.Path(a[a.index('-a')+1]); shutil.copyfile(e['MOCK_BOOT'] if p.name=='boot.fs' else e['MOCK_ROOT'],a[-1]);sys.exit(0)
+ p=pathlib.Path(a[a.index('-a')+1]); shutil.copyfile(e['MOCK_BOOT'] if p.name=='boot.fs' else (e['MOCK_BAD_TREE'] if e.get('MOCK_BAD_TREE') and a[-1].endswith('after-resize.tar') else e['MOCK_ROOT']),a[-1]);sys.exit(0)
 if n=='clamscan':print('MOCK AV scan');sys.exit(0)
 if n=='ssh':
  c=a[-1]
+ if subprocess.run(['sh','-n','-c',c]).returncode:sys.exit(96)
+ if 'serial-number' in c:print(e.get('MOCK_LIVE_SERIAL','TESTSERIAL'));sys.exit(0)
  if 'compatible' in c:print('nokia,argon');sys.exit(0)
  if 'cat /etc/os-release' in c:print('ID="bananarchy"\nVERSION_ID="a1205"\narmv7l');sys.exit(0)
  if 'Backing:' in c:print('Backing: /dev/mmcblk0p39');sys.exit(0)
  if 'sha256sum -c' in c:
-  for l in sys.stdin: print(l.rstrip().split('  ',1)[1]+(': FAILED' if e.get('MOCK_HASH_FAIL') else ': OK'))
-  sys.exit(1 if e.get('MOCK_HASH_FAIL') else 0)
+  if e.get('MOCK_NO_SUDO'):print('sudo: a password is required',file=sys.stderr);sys.exit(1)
+  bad=e.get('MOCK_HASH_FAIL') or e.get('MOCK_HASH_UNREADABLE')
+  for l in sys.stdin: print(l.rstrip().split('  ',1)[1]+(': FAILED open or read' if e.get('MOCK_HASH_UNREADABLE') else ': FAILED' if e.get('MOCK_HASH_FAIL') else ': OK'))
+  print('BANANARCHY_HASH_EXIT='+('1' if bad else '0'));sys.exit(1 if bad else 0)
  if 'tar -C /' in c:sys.stdout.buffer.write(pathlib.Path(e['MOCK_ROOT']).read_bytes());sys.exit(0)
- if c.startswith('find '):print('/etc/init.d/test');sys.exit(0)
- if 'dmesg' in c:sys.exit(0)
- if 'mmcli' in c:print('MOCK modem diagnostics');sys.exit(0)
+ if 'find "$p"' in c:print('/etc/init.d/test');sys.exit(0)
+ if 'dmesg' in c:
+  if e.get('MOCK_NO_SUDO'):print('sudo: a password is required');sys.exit(1)
+  if e.get('MOCK_KERNEL_FAIL'):print('FAIL: kernel/filesystem error\nBANANARCHY_KERNEL_STATUS=1');sys.exit(1)
+  print('BANANARCHY_KERNEL_STATUS=0');sys.exit(0)
+ if 'rc-status' in c:print('MOCK service health\nBANANARCHY_SERVICE_STATUS=0');sys.exit(0)
+ if 'mmcli' in c:
+  if e.get('MOCK_MODEM_FAIL'):print('FAIL: modem failed\nBANANARCHY_MODEM_STATUS=1');sys.exit(1)
+  if e.get('MOCK_MODEM_IDLE'):print('INCOMPLETE: cellular registration not established\nBANANARCHY_MODEM_STATUS=2');sys.exit(2)
+  print('MOCK modem diagnostics\nBANANARCHY_MODEM_STATUS=0');sys.exit(0)
+ if 'qmicli' in c:sys.exit(0)
  sys.exit(1)
 sys.exit(98)
 '''
@@ -77,13 +89,13 @@ class ToolkitTests(unittest.TestCase):
     self.log=self.p/'commands';self.env=dict(os.environ,PATH=str(self.bin)+':'+os.environ['PATH'],XDG_STATE_HOME=str(self.p/'state'),MOCK_LOG=str(self.log),MOCK_ROOT=str(self.p/'root.tar'),MOCK_BOOT=str(self.p/'boot.tar'))
  def tearDown(self): self.t.cleanup()
  def invoke(self,*a,extra=None):
-    return subprocess.run([str(BASE/'bananarchy-toolkit.sh'),*map(str,a)],env={**self.env,**(extra or {})},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=60)
+    return subprocess.run([str(BASE/'bananarchy-toolkit.sh'),*map(str,a)],env={**self.env,**(extra or {})},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=120)
  def interactive(self,args,replies,extra=None):
     pid,fd=pty.fork()
     if pid==0:os.execve(str(BASE/'bananarchy-toolkit.sh'),[str(BASE/'bananarchy-toolkit.sh'),*map(str,args)],{**self.env,**(extra or {})})
     data=b''; pos=0; start=time.monotonic(); status=None
     try:
-        while time.monotonic()-start<90:
+        while time.monotonic()-start<180:
             if select.select([fd],[],[],0.2)[0]:
                 try:b=os.read(fd,65536)
                 except OSError as x:
@@ -106,9 +118,15 @@ class ToolkitTests(unittest.TestCase):
                     data+=pending
                 break
         if status is None:
-            end,st=os.waitpid(pid,os.WNOHANG)
-            if end:status=os.waitstatus_to_exitcode(st)
-            else:os.kill(pid,9);os.waitpid(pid,0);self.fail('PTY timeout: '+data[-4000:].decode(errors='replace'))
+            # PTY hangup (EIO) can precede child exit by a few milliseconds.
+            deadline=time.monotonic()+3
+            while time.monotonic()<deadline:
+                end,st=os.waitpid(pid,os.WNOHANG)
+                if end:
+                    status=os.waitstatus_to_exitcode(st);break
+                time.sleep(0.02)
+            if status is None:
+                os.kill(pid,9);os.waitpid(pid,0);self.fail('PTY timeout: '+data[-4000:].decode(errors='replace'))
         self.assertEqual(pos,len(replies),data.decode(errors='replace'))
         return status,data.decode(errors='replace')
     finally:os.close(fd)
@@ -145,18 +163,92 @@ class ToolkitTests(unittest.TestCase):
  def test_install_post_attempt(self):
     rc,out=self.interactive(['install',self.rom,self.sha],[('Type REVIEWED-FINDINGS','REVIEWED-FINDINGS'),('Type INSTALL-TESTSERIAL','INSTALL-TESTSERIAL'),('Continue:',''),('Transport [ssh/adb]','ssh'),('USB SSH destination',''),('SSH port','')]);self.assertEqual(rc,2,out);self.assertIn('VERDICT: VERIFICATION INCOMPLETE',out);self.assertIn('Manifest comparison passed',out)
     self.assertIn('erase system',self.commands());self.assertIn(' reboot',self.commands());self.assertIn('sha256sum -c',self.commands())
- def test_post_hash_mismatch(self):
+ def install_replies(self):
+    return [('Type REVIEWED-FINDINGS','REVIEWED-FINDINGS'),('Type INSTALL-TESTSERIAL','INSTALL-TESTSERIAL'),('Continue:',''),('Transport [ssh/adb]','ssh'),('USB SSH destination',''),('SSH port','')]
+ def test_post_requires_completed_flash(self):
     r=self.invoke('check',self.rom,self.sha);self.assertEqual(r.returncode,0,r.stdout)
     run=next((self.p/'state'/'bananarchy-toolkit').glob('run-*'))
-    rc,out=self.interactive(['post',run],[('Transport [ssh/adb]','ssh'),('USB SSH destination',''),('SSH port','')],{'MOCK_HASH_FAIL':'1'});self.assertEqual(rc,1,out);self.assertIn('VERDICT: FAILED',out)
+    r=self.invoke('post',run);self.assertEqual(r.returncode,1,r.stdout);self.assertIn('No completed flash record',r.stdout);self.assertNotIn('ssh ',self.commands())
+ def test_post_hash_mismatch(self):
+    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_HASH_FAIL':'1'});self.assertEqual(rc,1,out);self.assertIn('VERDICT: FAILED',out)
+ def test_post_hash_unreadable(self):
+    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_HASH_UNREADABLE':'1'});self.assertEqual(rc,1,out);self.assertIn('could not be read',out)
+ def test_post_sudo_unavailable(self):
+    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_NO_SUDO':'1'});self.assertEqual(rc,2,out);self.assertNotIn('Manifest comparison passed',out)
+ def test_post_wrong_serial(self):
+    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_LIVE_SERIAL':'OTHER'});self.assertEqual(rc,1,out);self.assertIn('live serial differs',out);self.assertNotIn('sha256sum -c',self.commands())
+ def test_post_modem_failed(self):
+    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_MODEM_FAIL':'1'});self.assertEqual(rc,1,out);self.assertIn('FAIL: modem failed',out)
+ def test_post_modem_idle(self):
+    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_MODEM_IDLE':'1'});self.assertEqual(rc,2,out);self.assertIn('cellular registration not established',out)
+ def test_post_kernel_failure(self):
+    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_KERNEL_FAIL':'1'});self.assertEqual(rc,1,out);self.assertIn('Kernel/filesystem failure reported',out)
+ def test_noncompact_partition_tamper(self):
+    w=self.p/'parts';w.mkdir()
+    from unittest.mock import patch
+    with patch.dict(os.environ,self.env): ri.split(self.rom,w)
+    with self.rom.open('r+b') as f:f.seek(2048*512+4096);f.write(b'changed')
+    with self.assertRaisesRegex(ValueError,'Inspected partition mismatch'):ri.verify_partitions(self.rom,w)
+ def test_startup_inventory(self):
+    import post_review as pr
+    baseline=self.p/'baseline'; live=self.p/'live'; baseline.write_text('/etc/ssh/ssh_config\n/usr/local/bin/test\n')
+    live.write_text(baseline.read_text());self.assertEqual(pr.inventory(baseline,live),0)
+    live.write_text(baseline.read_text()+'/etc/init.d/new\n');self.assertEqual(pr.inventory(baseline,live),2)
+ def test_remote_backing_actual_shell(self):
+    # Extract the exact shipped snippet, not a duplicate implementation.
+    script=(BASE/'bananarchy-toolkit.sh').read_text().split("backing_script(){ cat <<'SH'\n",1)[1].split('\nSH\n',1)[0]
+    mount=self.p/'mountinfo'; block=self.p/'block'; (block/'loop0/loop').mkdir(parents=True)
+    back=block/'loop0/loop/backing_file';back.write_text('/dev/mmcblk0p39\n')
+    mount.write_text('1 0 7:2 / / rw - ext4 /dev/loop0p2 rw\n2 1 7:1 / /boot rw - ext4 /dev/loop0p1 rw\n')
+    def check():return subprocess.run(['sh','-c',script,'fixture',str(mount),str(block)],capture_output=True,text=True)
+    self.assertEqual(check().returncode,0,check().stdout)
+    back.write_text('/dev/mmcblk1p1\n');self.assertNotEqual(check().returncode,0)
+    back.write_text('/dev/mmcblk0p39\n');mount.write_text(mount.read_text().replace('/dev/loop0p1','/dev/loop0p2'));self.assertNotEqual(check().returncode,0)
+ def test_remote_health_actual_shell(self):
+    script=(BASE/'bananarchy-toolkit.sh').read_text().split("kernel_script(){ cat <<'SH'\n",1)[1].split('\nSH\n',1)[0]
+    d=self.bin/'dmesg';d.write_text('#!/bin/sh\nprintf "%s\\n" "$DMESG_FIXTURE"\n');d.chmod(0o755)
+    for text,rc in [('normal boot',0),('modem crashed',2),('Oops: kernel failure',1)]:
+        r=subprocess.run(['sh','-c',script],env={**self.env,'DMESG_FIXTURE':text},capture_output=True,text=True);self.assertEqual(r.returncode,rc,r.stdout+r.stderr)
+ def test_remote_modem_actual_shell(self):
+    script=(BASE/'bananarchy-toolkit.sh').read_text().split("modem_script(){ cat <<'SH'\n",1)[1].split('\nSH\n',1)[0]
+    proc=self.p/'remoteproc'; modem=proc/'remoteproc0';modem.mkdir(parents=True);(modem/'name').write_text('modem\n');(modem/'state').write_text('running\n')
+    mm=self.bin/'mmcli';mm.write_text("""#!/bin/sh
+if [ "$1" = -i ]; then exit 0; fi
+printf '%s\n' "modem.generic.state : $MODEM_STATE" "modem.3gpp.registration-state : $REG_STATE" "modem.generic.sim : /org/freedesktop/ModemManager1/SIM/0" "modem.generic.unlock-required : none"
+""");mm.chmod(0o755)
+    for state,reg,rc in [('registered','home',0),('enabled','idle',2),('failed','unknown',1)]:
+        r=subprocess.run(['sh','-c',script,'fixture',str(proc)],env={**self.env,'MODEM_STATE':state,'REG_STATE':reg},capture_output=True,text=True);self.assertEqual(r.returncode,rc,r.stdout+r.stderr)
+    (modem/'state').write_text('crashed\n');r=subprocess.run(['sh','-c',script,'fixture',str(proc)],env={**self.env,'MODEM_STATE':'registered','REG_STATE':'home'},capture_output=True,text=True);self.assertEqual(r.returncode,1,r.stdout+r.stderr)
+ def test_resize_changed_tree_rejected(self):
+    large=self.p/'large.img';image(large,300);work=self.p/'resize';work.mkdir();bad=self.p/'bad.tar';tar(bad,{'etc/init.d/changed':b'changed'})
+    r=subprocess.run([sys.executable,str(BASE/'rom_inspect.py'),'prepare',str(large),str(work),str(304*M),ri.digest(large)],env={**self.env,'MOCK_FORCE':'1','MOCK_BAD_TREE':str(bad)},capture_output=True,text=True,timeout=180)
+    self.assertNotEqual(r.returncode,0,r.stdout);self.assertIn('Filesystem tree content/metadata changed',r.stdout);self.assertFalse((work/'flash-path').exists())
  def test_mock_resize_and_content_check(self):
     large=self.p/'large.img'; image(large,300); original=ri.digest(large); work=self.p/'resize';work.mkdir()
-    r=subprocess.run([sys.executable,str(BASE/'rom_inspect.py'),'prepare',str(large),str(work),str(305*M),original],env={**self.env,'MOCK_FORCE':'1'},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=90)
+    r=subprocess.run([sys.executable,str(BASE/'rom_inspect.py'),'prepare',str(large),str(work),str(305*M),original],env={**self.env,'MOCK_FORCE':'1'},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=180)
     # 305 MiB includes 5 MiB boot/padding and 32 MiB slack; target root is 268 MiB; input is 305 MiB exactly, so force a smaller cap instead below.
     self.assertEqual(r.returncode,0,r.stdout)
     work2=self.p/'resize2';work2.mkdir()
-    r=subprocess.run([sys.executable,str(BASE/'rom_inspect.py'),'prepare',str(large),str(work2),str(304*M),original],env={**self.env,'MOCK_FORCE':'1'},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=90)
+    r=subprocess.run([sys.executable,str(BASE/'rom_inspect.py'),'prepare',str(large),str(work2),str(304*M),original],env={**self.env,'MOCK_FORCE':'1'},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=180)
     self.assertEqual(r.returncode,0,r.stdout); self.assertIn('tree comparison passed',r.stdout);self.assertIn('retrying forced resize',r.stdout);self.assertLessEqual((work2/'compact.img').stat().st_size,304*M);self.assertEqual(ri.digest(large),original)
+
+class RealFilesystemTests(unittest.TestCase):
+ @unittest.skipUnless(all(shutil.which(x) for x in ('mkfs.ext4','e2fsck','resize2fs','guestfish')), 'real e2fsprogs/libguestfs unavailable')
+ def test_real_resize_and_partition_bytes(self):
+    # No device access: real ext4 files and real appliance, disposable working directory.
+    with tempfile.TemporaryDirectory() as tmp:
+        p=pathlib.Path(tmp); img=p/'real.img'; image(img,300)
+        parts=ri.layout(img)
+        for (start,count),label,dirname in zip(parts,('pmOS_boot','pmOS_root'),('boot-src','root-src')):
+            fs=p/(label+'.fs'); fs.touch(); os.truncate(fs,count*512)
+            source=p/dirname; source.mkdir(); (source/'marker').write_bytes(b'preserve me\n')
+            subprocess.run(['mkfs.ext4','-F','-q','-L',label,'-d',str(source),str(fs)],check=True)
+            with img.open('r+b') as out,fs.open('rb') as f:out.seek(start*512);ri.copy_n(f,out,count*512)
+        before=ri.digest(img); work=p/'work';work.mkdir()
+        result=ri.compact(img,work,304*M)
+        self.assertEqual(result.name,'compact.img');self.assertLessEqual(result.stat().st_size,304*M)
+        ri.verify_partitions(result,work);self.assertEqual(ri.digest(img),before)
+        # The real shrink routine also checks the full exported tree before/after.
 
 if __name__=='__main__':
  if os.geteuid()==0:sys.exit('Run tests as an ordinary user (the toolkit refuses root).')

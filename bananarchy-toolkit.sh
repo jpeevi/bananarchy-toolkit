@@ -106,45 +106,146 @@ remote_setup(){
    ASERIAL=${adbs[0]}; REMOTE=(adb -s "$ASERIAL" shell -T); REMOTE_TTY=(adb -s "$ASERIAL" shell -t); TRANSPORT=adb
  else die 'Unsupported transport'; fi
 }
-remote(){ "${REMOTE[@]}" "$@"; }
+remote(){ timeout 600 "${REMOTE[@]}" "$@"; }
 identity_live(){
  local compatible
  compatible=$(remote 'tr "\000" "\n" </proc/device-tree/compatible 2>/dev/null || tr "\000" "\n" </sys/firmware/devicetree/base/compatible 2>/dev/null') || return 1
  say "Live DT compatible: $compatible"
  grep -Exq 'nokia,(argon|8110-4g)' <<<"$compatible"
 }
+# Shared POSIX shell snippets: also exercised by the regression suite.
+backing_script(){ cat <<'SH'
+set -e
+mountinfo=${1:-/proc/self/mountinfo}
+blockdir=${2:-/sys/class/block}
+rootloop=
+for path in / /boot; do
+ src=$(awk -v p="$path" '$5==p {for(i=1;i<=NF;i++)if($i=="-"){print $(i+2); exit}}' "$mountinfo")
+ echo "$path source=$src"
+ case "$path:$src" in
+  /:/dev/loop[0-9]*p2|/boot:/dev/loop[0-9]*p1) ;;
+  *) exit 1;;
+ esac
+ loop=${src##*/}; loop=${loop%p[12]}
+ case "$loop" in loop[0-9]*) ;; *) exit 1;; esac
+ case "${loop#loop}" in *[!0-9]*) exit 1;; esac
+ if [ "$path" = / ]; then rootloop=$loop; else [ "$loop" = "$rootloop" ] || exit 1; fi
+ back=$(cat "$blockdir/$loop/loop/backing_file")
+ echo "Backing: $back"
+ case "$back" in /dev/mmcblk0p39|/dev/disk/by-partlabel/userdata) ;; *) exit 1;; esac
+done
+SH
+}
+serial_script(){ cat <<'SH'
+for f in /proc/device-tree/serial-number /sys/firmware/devicetree/base/serial-number; do
+ if [ -r "$f" ]; then tr -d '\000\r\n' < "$f"; printf '\n'; exit 0; fi
+done
+if command -v getprop >/dev/null 2>&1; then getprop ro.serialno; else exit 2; fi
+SH
+}
+# Only execute read-only fixed commands as root on the phone. Never escalate on the host.
+# If the user has no passwordless sudo, report missing evidence rather than prompting for a password in a data stream.
+privileged(){
+ local quoted; quoted="'${1//\'/\'\\\'\'}'"
+ remote "if [ \"\$(id -u)\" = 0 ]; then sh -c $quoted; elif command -v sudo >/dev/null 2>&1; then sudo -n sh -c $quoted; else exit 125; fi"
+}
+modem_script(){ cat <<'SH'
+command -v mmcli >/dev/null 2>&1 || { echo 'INCOMPLETE: mmcli unavailable'; exit 2; }
+raw=$(mmcli -m any -K 2>&1) || { echo 'INCOMPLETE: modem object unavailable'; exit 2; }
+field(){ printf '%s\n' "$raw" | awk -F: -v key="$1" '$1 ~ "^[[:space:]]*" key "[[:space:]]*$" {sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); print; exit}'; }
+state=$(field 'modem[.]generic[.]state'); reg=$(field 'modem[.]3gpp[.]registration-state'); sim=$(field 'modem[.]generic[.]sim'); lock=$(field 'modem[.]generic[.]unlock-required')
+printf 'Modem state: %s\nRegistration: %s\nSIM object: %s\nSIM lock: %s\n' "$state" "$reg" "$sim" "$lock"
+result=0
+case "$state" in failed) echo 'FAIL: modem failed'; result=1;; registered|connected|connecting|enabled|searching) ;; *) echo 'INCOMPLETE: modem not operational'; result=2;; esac
+case "$sim" in /org/freedesktop/ModemManager1/SIM/*) if mmcli -i "$sim" -K >/dev/null 2>&1; then echo 'SIM object readable'; else echo 'INCOMPLETE: SIM object inaccessible'; [ "$result" = 1 ] || result=2; fi;; *) echo 'INCOMPLETE: no SIM object'; [ "$result" = 1 ] || result=2;; esac
+case "$lock" in none|sim-pin2|sim-puk2) ;; *) echo 'INCOMPLETE: SIM lock not clear'; [ "$result" = 1 ] || result=2;; esac
+case "$reg" in home|roaming) ;; *) echo 'INCOMPLETE: cellular registration not established'; [ "$result" = 1 ] || result=2;; esac
+found=0
+for f in "${1:-/sys/class/remoteproc}"/remoteproc*/name; do
+ [ -r "$f" ] || continue
+ name=$(cat "$f") || continue
+ case "$name" in *modem*|*mpss*|*MPSS*)
+  found=1; st=$(cat "${f%/name}/state") || st=unknown
+  printf 'Modem remoteproc %s: %s\n' "$name" "$st"
+  case "$st" in running) ;; crashed) echo 'FAIL: modem remoteproc crashed'; result=1;; *) echo 'INCOMPLETE: modem remoteproc not running'; [ "$result" = 1 ] || result=2;; esac;;
+ esac
+done
+if [ "$found" = 0 ]; then echo 'INCOMPLETE: modem remoteproc identity unavailable'; [ "$result" = 1 ] || result=2; fi
+printf 'BANANARCHY_MODEM_STATUS=%s\n' "$result"
+exit "$result"
+SH
+}
+health_script(){ cat <<'SH'
+result=0
+date || result=2
+uptime || result=2
+uname -r || result=2
+df -h / /boot || result=2
+lsblk || result=2
+if command -v rc-status >/dev/null 2>&1; then
+ services=$(rc-status --nocolor) || { echo 'INCOMPLETE: rc-status failed'; exit 2; }
+ printf '%s\n' "$services"
+ if printf '%s\n' "$services" | grep -Ei '\[[[:space:]]*(crashed|failed)[[:space:]]*\]'; then echo 'FAIL: crashed/failed service'; echo 'BANANARCHY_SERVICE_STATUS=1'; exit 1; fi
+else echo 'INCOMPLETE: service manager unavailable'; result=2; fi
+printf 'BANANARCHY_SERVICE_STATUS=%s\n' "$result"
+exit "$result"
+SH
+}
+kernel_script(){ cat <<'SH'
+x=$(dmesg) || exit 2
+if printf '%s\n' "$x" | grep -Ei 'Oops:|Unable to handle kernel paging request|EXT4-fs error|Kernel panic'; then echo 'FAIL: kernel/filesystem error'; echo 'BANANARCHY_KERNEL_STATUS=1'; exit 1; fi
+printf '%s\n' "$x" | grep -Ei 'fatal|crash|oops|paging request|EXT4-fs error|I/O error'
+r=$?
+case "$r" in 0) echo 'REVIEW: kernel error patterns found'; exit 2;; 1) echo 'No selected kernel error patterns found'; echo 'BANANARCHY_KERNEL_STATUS=0'; exit 0;; *) exit 2;; esac
+SH
+}
 modem(){
- remote 'uptime; command -v mmcli >/dev/null && { mmcli -L; mmcli -m any 2>&1 | grep -viE "imei|equipment id|imsi|iccid|own numbers|device id"; }; for f in /sys/class/remoteproc/remoteproc*/state; do [ -r "$f" ] && { printf "%s: " "$f"; cat "$f"; }; done; command -v qmicli >/dev/null && { sudo -n timeout 10 qmicli -d qrtr://0 --dms-get-operating-mode; sudo -n timeout 10 qmicli -d qrtr://0 --nas-get-serving-system; }; true'
+ local rc=0 out
+ out=$(remote "$(modem_script)" 2>&1) || rc=$?
+ say "$out"
+ # Additional QMI evidence is diagnostic only; do not print subscriber identifiers.
+ remote 'command -v qmicli >/dev/null && { sudo -n timeout 10 qmicli -d qrtr://0 --dms-get-operating-mode; sudo -n timeout 10 qmicli -d qrtr://0 --nas-get-serving-system; }; true' || true
+ if [[ $rc == 1 ]] && grep -Fxq 'BANANARCHY_MODEM_STATUS=1' <<<"$out"; then return 1; fi
+ if [[ $rc == 0 ]] && grep -Fxq 'BANANARCHY_MODEM_STATUS=0' <<<"$out"; then return 0; fi
+ say 'INCOMPLETE: modem verification not established'; return 2
 }
 health(){
- remote 'date; uptime; uname -r; df -h / /boot; lsblk; command -v rc-status >/dev/null && rc-status --nocolor; true'
- if [[ $TRANSPORT == ssh ]]; then
-   "${REMOTE_TTY[@]}" 'sudo dmesg | grep -Ei "fatal|crash|oops|paging request|EXT4-fs error|I/O error" | tail -60; true'
- else remote 'dmesg | grep -Ei "fatal|crash|oops|paging request|EXT4-fs error|I/O error" | tail -60; true'; fi
+ local rc=0 kr=0 services logs
+ services=$(remote "$(health_script)" 2>&1) || rc=$?
+ say "$services"
+ logs=$(privileged "$(kernel_script)" 2>&1) || kr=$?
+ say "$logs"
+ if [[ $kr == 1 ]] && grep -Fxq 'BANANARCHY_KERNEL_STATUS=1' <<<"$logs"; then say 'Kernel/filesystem failure reported'; return 1; fi
+ if [[ $rc == 1 ]] && grep -Fxq 'BANANARCHY_SERVICE_STATUS=1' <<<"$services"; then return 1; fi
+ if [[ $rc == 0 && $kr == 0 ]] && grep -Fxq 'BANANARCHY_SERVICE_STATUS=0' <<<"$services" && grep -Fxq 'BANANARCHY_KERNEL_STATUS=0' <<<"$logs"; then return 0; fi
+ say 'INCOMPLETE: health or kernel review pending'; return 2
 }
 post(){
- local failed=0 incomplete=0 want got live
- [[ -s $RUN/version && -s $RUN/manifest.sha256 ]] || die 'No pre-install manifest in this run'
+ local failed=0 incomplete=0 want got live flashed hr=0 rc=0
+ [[ -s $RUN/version && -s $RUN/manifest.sha256 && -f $RUN/startup-paths.txt && -s $RUN/flashed-serial ]] || die 'No completed flash record and pre-install evidence in this run'
+ IFS= read -r flashed < "$RUN/flashed-serial"
+ [[ $flashed =~ ^[a-zA-Z0-9._:-]+$ ]] || die 'Invalid recorded Fastboot serial'
  say 'POST-INSTALL CHECKS: connect phone by USB; allow desktop to boot. No automatic trust of new SSH keys.'
  remote_setup post
  if ! identity_live; then say 'VERDICT: VERIFICATION INCOMPLETE — live Argon identity not confirmed'; return 2; fi
+ if [[ $TRANSPORT == adb ]]; then live=$ASERIAL; else live=$(remote "$(serial_script)") || live=''; fi
+ if [[ -z $live ]]; then say 'VERDICT: VERIFICATION INCOMPLETE — live serial unavailable; cannot bind to flashed device'; return 2; fi
+ if [[ $live != "$flashed" ]]; then say 'VERDICT: FAILED — live serial differs from flashed serial (or incompatible serial representation); no further checks'; return 1; fi
+ say 'Live serial matches recorded Fastboot serial.'
  IFS= read -r want < "$RUN/version"
  got=$(remote 'cat /etc/os-release; uname -m; cat /proc/self/mountinfo; lsblk; df -h / /boot') || { say 'VERDICT: VERIFICATION INCOMPLETE — post-install connection failed'; return 2; }
  say "$got"
  if ! grep -Eq '^ID="?bananarchy"?$' <<<"$got" || { ! grep -Fxq "VERSION_ID=$want" <<<"$got" && ! grep -Fxq "VERSION_ID=\"$want\"" <<<"$got"; }; then say 'FAIL: release identity mismatch'; failed=1; fi
  if ! grep -Eq '^armv[67]l$' <<<"$got"; then say 'FAIL: live architecture mismatch'; failed=1; fi
- # Check that / and /boot are loop partitions from internal userdata, not an inserted SD card.
- if ! remote 'set -e; for path in / /boot; do src=$(awk -v p="$path" '\''$5==p {for(i=1;i<=NF;i++)if($i=="-"){print $(i+2); exit}}'\'' /proc/self/mountinfo); echo "$path source=$src"; case "$src" in /dev/loop[0-9]*p[12]) loop=${src##*/}; loop=${loop%p[12]}; back=$(cat /sys/class/block/$loop/loop/backing_file); echo "Backing: $back"; case "$back" in /dev/mmcblk0p39|/dev/disk/by-partlabel/userdata) ;; *) exit 1;; esac;; *) exit 1;; esac; done'; then say 'Internal userdata backing not verified'; incomplete=1; fi
- say 'Comparing immutable file hashes against the pre-install manifest (verbose per file).'
- # Non-root read access may be denied; do not claim verified in that case.
- if remote 'sha256sum -c -' < "$RUN/manifest.sha256" > "$RUN/post-hashes.txt" 2>&1; then
-   cat "$RUN/post-hashes.txt"; say 'Manifest comparison passed'
- else
-   cat "$RUN/post-hashes.txt"; say 'File hash mismatches, unreadable files or transport failure'; incomplete=1
-   if grep -Eq ': FAILED$' "$RUN/post-hashes.txt"; then failed=1; fi
- fi
+ if ! remote "$(backing_script)"; then say 'Internal userdata backing not verified'; incomplete=1; fi
+ say 'Comparing immutable file hashes using read-only privileged access (verbose per file).'
+ privileged 'sha256sum -c -; r=$?; printf "\nBANANARCHY_HASH_EXIT=%s\n" "$r"; exit "$r"' < "$RUN/manifest.sha256" > "$RUN/post-hashes.txt" 2>&1 || hr=$?
+ cat "$RUN/post-hashes.txt"
+ python3 "$BASE/post_review.py" hashes "$RUN/manifest.sha256" "$RUN/post-hashes.txt" || rc=$?
+ if [[ $rc == 1 ]] || grep -Fxq 'BANANARCHY_HASH_EXIT=1' "$RUN/post-hashes.txt"; then say 'FAIL: listed file hash mismatch or read failure'; failed=1
+ elif [[ $rc == 0 && $hr == 0 ]] && grep -Fxq 'BANANARCHY_HASH_EXIT=0' "$RUN/post-hashes.txt"; then say 'Manifest comparison passed'
+ else say 'INCOMPLETE: privileged hash access or transport unavailable/incomplete'; incomplete=1; fi
  say 'Checking for unexpected startup/security files (readable paths only).'
- # Archive only system configuration and local executables. No extraction on host.
  if remote 'tar -C / -cf - etc usr/local' > "$RUN/post-config.tar"; then
    if ! python3 "$BASE/rom_inspect.py" scan-live "$RUN/post-config.tar"; then incomplete=1; fi
  else
@@ -153,22 +254,16 @@ post(){
    incomplete=1
  fi
  rm -f -- "$RUN/post-config.tar"
- if remote 'find /etc/init.d /etc/modprobe.d /etc/local.d /usr/local /etc/ssh -type f -print' > "$RUN/post-startup-paths.txt"; then
-   if ! python3 "$BASE/post_review.py" "$RUN/manifest.sha256" "$RUN/post-startup-paths.txt"; then incomplete=1; fi
- else incomplete=1; fi
+ if privileged 'for p in /etc/init.d /etc/modprobe.d /etc/local.d /usr/local /etc/ssh; do if [ -d "$p" ]; then find "$p" \( -type f -o -type l \) -print || exit 2; fi; done' > "$RUN/post-startup-paths.txt"; then
+   if ! python3 "$BASE/post_review.py" inventory "$RUN/startup-paths.txt" "$RUN/post-startup-paths.txt"; then incomplete=1; fi
+ else say 'INCOMPLETE: privileged startup inventory unavailable'; incomplete=1; fi
  say 'Post-install filesystem check: live mounts and logs only; offline fsck/readback not supported by this workflow.'
- # Obtain kernel diagnostics without a pipeline masking permission failure.
- if [[ $TRANSPORT == ssh ]]; then
-   if ! "${REMOTE_TTY[@]}" 'sudo sh -c '\''x=$(dmesg) || exit 2; printf "%s\n" "$x" | grep -Ei "fatal|crash|oops|paging request|EXT4-fs error|I/O error"; [ "$?" -eq 1 ]'\''' ; then say 'Kernel errors found or privileged log check unavailable'; incomplete=1; fi
- else
-   if ! remote 'x=$(dmesg) || exit 2; printf "%s\n" "$x" | grep -Ei "fatal|crash|oops|paging request|EXT4-fs error|I/O error"; [ "$?" -eq 1 ]'; then incomplete=1; fi
- fi
- modem || incomplete=1
- say 'Security review is limited to pre-install heuristics and post-install manifest/startup-path checks. Device-reported evidence is not independent attestation.'
- ((failed==0)) || { say 'VERDICT: FAILED (identity or content mismatch)'; return 1; }
- # Raw partition readback, offline fsck, full live malware scan and network registration cannot be guaranteed.
+ rc=0; health || rc=$?; case "$rc" in 1) failed=1;; 0) ;; *) incomplete=1;; esac
+ rc=0; modem || rc=$?; case "$rc" in 1) failed=1;; 0) ;; *) incomplete=1;; esac
+ say 'Device-reported evidence is not independent attestation.'
+ ((failed==0)) || { say 'VERDICT: FAILED (identity, content or device-health mismatch)'; return 1; }
  say "Post-check flags: additional incomplete/review=$incomplete"
- say 'VERDICT: VERIFICATION INCOMPLETE — booted image checked; full raw readback/offline fsck and cellular functionality not established.'
+ say 'VERDICT: VERIFICATION INCOMPLETE — full raw readback, offline fsck and independent attestation unavailable.'
  return 2
 }
 install(){
@@ -186,9 +281,9 @@ install(){
  cmd "${FB[@]}" erase userdata || die 'userdata erase failed; no flash/reboot attempted'
  cmd "${FB[@]}" flash userdata "$IMAGE" || die 'Flash failed; remain in Fastboot; do not boot partial image'
  cmd "${FB[@]}" erase system || die 'system erase failed; no reboot attempted'
- cmd "${FB[@]}" reboot || die 'Reboot command failed'
- say 'Flash/erase acknowledged by Fastboot; not an installation verification.'
  printf '%s\n' "$SERIAL" > "$RUN/flashed-serial"
+ cmd "${FB[@]}" reboot || die 'Reboot command failed; flash record retained for repeat post-check'
+ say 'Flash/erase acknowledged by Fastboot; not an installation verification.'
  say 'After the phone has booted, press Enter for mandatory post-install checks. If it cannot boot, press Enter to attempt anyway.'
  ask 'Continue: '
  post
@@ -237,7 +332,7 @@ main(){
  local action=${1:-menu}; shift || true
  case "$action" in menu) menu; return;; -h|--help|help) usage; return;; esac
  need python3 timeout sha256sum
- if [[ $action == install || $action == clean || $action == reboot || $action == adb-fastboot ]]; then
+ if [[ $action == install || $action == clean || $action == reboot || $action == adb-fastboot || $action == post ]]; then
    need flock; exec 9>"$STATE/device.lock"; flock -n 9 || die 'Another device operation is running'
  fi
  if [[ $action == post ]]; then

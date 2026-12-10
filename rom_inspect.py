@@ -8,8 +8,12 @@ SECTOR=512
 def log(s): print(s, flush=True)
 def require(ok, msg):
     if not ok: raise ValueError(msg)
+def stream_digest(f):
+    h=hashlib.sha256()
+    for block in iter(lambda: f.read(1024*1024), b''): h.update(block)
+    return h.hexdigest()
 def digest(p):
-    with open(p,'rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+    with open(p,'rb') as f: return stream_digest(f)
 def run(*args):
     log('+ '+repr(args)); subprocess.run(args,check=True)
 def copy_n(src,dst,n):
@@ -39,7 +43,9 @@ def stage(src,out,expected):
     else:
         require(src.suffix.lower()=='.img','Expected ZIP or raw IMG'); shutil.copyfile(src,out)
     # Catch input replacement while staging (not a defense against a hostile local user).
-    require(digest(src)==h,'Source changed during staging'); log('Staged image SHA-256: '+digest(out))
+    require(digest(src)==h,'Source changed during staging')
+    if not zipfile.is_zipfile(src): require(digest(out)==h,'Staged raw image differs from input')
+    log('Staged image SHA-256: '+digest(out))
 
 def layout(p):
     size=p.stat().st_size
@@ -112,14 +118,20 @@ def compact(img,work,capacity):
         # CHS fields are saturated; Linux/LK2nd use LBA fields.
         o.seek(462+5); o.write(b'\xfe\xff\xff')
     layout(out); require(out.stat().st_size<=capacity,'Compact image too large')
-    # Verify rebuilt boot and root data exactly against inspected filesystem copies.
-    with out.open('rb') as f:
-        for (s,count),name in zip(layout(out),['boot.fs','root.fs']):
+    verify_partitions(out,work)
+    return out
+
+def verify_partitions(img,work):
+    # Both resized and untouched images must match the filesystem copies inspected.
+    with img.open('rb') as f:
+        for (s,count),name in zip(layout(img),['boot.fs','root.fs']):
+            part=work/name
+            require(part.stat().st_size==count*512,'Partition copy size mismatch')
             f.seek(s*512); h=hashlib.sha256(); left=count*512
             while left:
-                b=f.read(min(left,4*1024**2)); require(b,'Truncated rebuilt image'); h.update(b); left-=len(b)
-            require(h.hexdigest()==digest(work/name),'Rebuilt partition mismatch')
-    return out
+                b=f.read(min(left,4*1024**2)); require(b,'Truncated image partition'); h.update(b); left-=len(b)
+            require(h.hexdigest()==digest(part),'Inspected partition mismatch: '+name)
+    log('Image partition bytes match inspected copies.')
 
 def archive_tree(path):
     result={}
@@ -127,7 +139,7 @@ def archive_tree(path):
         for m in t:
             name=str(pathlib.PurePosixPath(m.name))
             require(name not in result,'Duplicate tar member')
-            h=hashlib.file_digest(t.extractfile(m),'sha256').hexdigest() if m.isfile() else ''
+            h=stream_digest(t.extractfile(m)) if m.isfile() else ''
             result[name]=(m.type,m.mode,m.uid,m.gid,m.linkname,m.devmajor,m.devminor,h)
             require(len(result)<=500000,'Archive tree member limit exceeded')
     return result
@@ -140,7 +152,9 @@ PATTERNS={
  'world writable sensitive file':rb'\bchmod\s+(?:0?777|a\+w)\s+[^\n]*(?:/etc/(?:shadow|sudoers)|/root/\.ssh)',
  'encoded shell execution':rb'base64\s+(?:-d|--decode)[^\n]{0,120}\|\s*(?:/bin/)?(?:ba)?sh\b',
 }
-IMMUTABLE=('usr/','bin/','sbin/','lib/','lib64/','etc/init.d/','etc/modprobe.d/','etc/NetworkManager/dispatcher.d/','etc/cron','etc/local.d/','etc/ssh/sshd_config','etc/sudoers','etc/doas.conf','etc/os-release','etc/ld.so.preload','etc/profile','etc/udev/rules.d/','etc/pam.d/','etc/rc.local','etc/periodic/')
+IMMUTABLE=('usr/','bin/','sbin/','lib/','lib64/','etc/init.d/','etc/modprobe.d/','etc/NetworkManager/dispatcher.d/','etc/cron','etc/local.d/','etc/ssh/','etc/sudoers','etc/doas.conf','etc/os-release','etc/ld.so.preload','etc/profile','etc/udev/rules.d/','etc/pam.d/','etc/rc.local','etc/periodic/')
+
+STARTUP=('etc/init.d/','etc/modprobe.d/','etc/local.d/','usr/local/','etc/ssh/')
 
 def scan_archive(path,kind,manifest,meta,findings):
     seen=set(); count=0; scanned=0; total=0; hashes=0
@@ -156,6 +170,8 @@ def scan_archive(path,kind,manifest,meta,findings):
             if name.endswith(('/id_rsa','/id_ed25519','/id_ecdsa')) or re.search(r'(^|/)ssh_host_.*_key$',name): findings.append(f'REVIEW bundled private-key path: {kind}/{name}')
             if name.endswith('/authorized_keys') or name.endswith('/authorized_keys2'):
                 if m.size: findings.append(f'REVIEW preinstalled authorized keys: {kind}/{name}')
+            if kind=='root' and name.startswith(STARTUP) and (m.isfile() or m.islnk() or m.issym()):
+                meta.setdefault('startup',[]).append('/'+name)
             if m.issym():
                 if kind=='root' and name in ('etc/os-release','bin/sh'): meta[name+'_link']=m.linkname
                 continue
@@ -209,6 +225,7 @@ def inspect(work):
     require(meta.get('argon_dtb') and 'qcom-msm8905-nokia-argon.dtb' in meta.get('extlinux',''),'Argon DTB/boot configuration mismatch')
     require(meta.get('vmlinuz') and meta.get('initramfs'),'Boot files missing')
     (work/'manifest.sha256').write_text(''.join(sorted(manifest)))
+    (work/'startup-paths.txt').write_text(''.join(x+'\n' for x in sorted(meta.get('startup',[]))))
     (work/'version').write_text(version.group(1)+'\n')
     (work/'findings.txt').write_text('\n'.join(findings)+'\n')
     log('ROM release: '+version.group(1)); log('Manifest file count: '+str(len(manifest))); log('Unhashed hardlinks: '+str(meta.get('hardlinks',0)))
@@ -235,8 +252,11 @@ def main():
     require(0<=v.capacity<=LIMIT,'Invalid capacity'); stage(v.source,v.work/'original.img',v.sha)
     staged=v.work/'original.img'
     require(shutil.disk_usage(v.work).free >= staged.stat().st_size*4+256*1024**2,'Insufficient space for split files, compact image and inspection archives')
-    image=compact(staged,v.work,v.capacity); inspect(v.work)
-    (v.work/'flash-path').write_text(str(image.resolve())+'\n'); (v.work/'flash.sha256').write_text(digest(image)+'\n')
+    image=compact(staged,v.work,v.capacity)
+    before=digest(image)
+    verify_partitions(image,v.work); inspect(v.work); verify_partitions(image,v.work)
+    require(digest(image)==before,'Flash candidate changed during inspection')
+    (v.work/'flash-path').write_text(str(image.resolve())+'\n'); (v.work/'flash.sha256').write_text(before+'\n')
     log('Verified flash candidate SHA-256: '+digest(image)); log('Prepared image: '+str(image))
 if __name__=='__main__':
     try: main()

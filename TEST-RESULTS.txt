@@ -1,7 +1,11 @@
-Verification: Bash syntax and Python compilation passed.
-Synthetic regression suite: all device/EXT4/libguestfs/antivirus operations mocked; no real phone flashed.
-Initial PTY test run exposed final-output capture race; fixed log flush and PTY drain; final full rerun below.
-test_archive_rejects_traversal (__main__.ToolkitTests.test_archive_rejects_traversal) ... Input SHA-256: 2809463595905ef124c0de7d5f292abdb3fb9c5468336212e5184e4b512aeb3c
+Bananarchy ROM Toolkit v1.1 — verification record
+Bash syntax: PASS. Python compilation: PASS (Python 3.13.5).
+Final suite: 25 passed, 0 failed, 1 skipped (26 total). Device transports and destructive operations mocked; selected exact remote POSIX snippets executed against local fixtures.
+Real filesystem integration skipped: e2fsprogs/libguestfs unavailable. Real forced shrink, physical Fastboot/ADB/SSH, cross-transport serial mapping and actual modem behavior not verified. Python 3.10 compatibility change not executed under Python 3.10.
+Earlier runs found missing mock PATH and a PTY child-reap race; corrected test harness and reran full suite below.
+
+test_real_resize_and_partition_bytes (__main__.RealFilesystemTests.test_real_resize_and_partition_bytes) ... skipped 'real e2fsprogs/libguestfs unavailable'
+test_archive_rejects_traversal (__main__.ToolkitTests.test_archive_rejects_traversal) ... Input SHA-256: 3b4c91a7d6f79765e95c83d2cec8a5284e5d35187968e9bbb683cc22173b7793
 AUTHENTICITY UNVERIFIED: no independently trusted SHA-256 supplied
 ok
 test_cancel_clean (__main__.ToolkitTests.test_cancel_clean) ... ok
@@ -14,12 +18,34 @@ test_layout_and_checksum (__main__.ToolkitTests.test_layout_and_checksum) ... MB
 Input SHA-256: fdea7edd4746c50bf1891ff21e508b1e289a23258964088c2598a620c4d1e4ed
 ok
 test_mock_resize_and_content_check (__main__.ToolkitTests.test_mock_resize_and_content_check) ... ok
+test_noncompact_partition_tamper (__main__.ToolkitTests.test_noncompact_partition_tamper) ... MBR: boot start=2048 sectors=8192; root start=10240 sectors=16384; image=13631488 bytes
+EXT label='pmOS_boot', blocks=1024, block size=4096
++ ('e2fsck', '-f', '-n', '/tmp/tmpm_dmmhgm/parts/boot.fs')
+EXT label='pmOS_root', blocks=2048, block size=4096
++ ('e2fsck', '-f', '-n', '/tmp/tmpm_dmmhgm/parts/root.fs')
+MBR: boot start=2048 sectors=8192; root start=10240 sectors=16384; image=13631488 bytes
+ok
 test_post_hash_mismatch (__main__.ToolkitTests.test_post_hash_mismatch) ... ok
-test_suspicious_file (__main__.ToolkitTests.test_suspicious_file) ... root: 2 entries; 54 file bytes; 2 text candidates; 1 manifest files
+test_post_hash_unreadable (__main__.ToolkitTests.test_post_hash_unreadable) ... ok
+test_post_kernel_failure (__main__.ToolkitTests.test_post_kernel_failure) ... ok
+test_post_modem_failed (__main__.ToolkitTests.test_post_modem_failed) ... ok
+test_post_modem_idle (__main__.ToolkitTests.test_post_modem_idle) ... ok
+test_post_requires_completed_flash (__main__.ToolkitTests.test_post_requires_completed_flash) ... ok
+test_post_sudo_unavailable (__main__.ToolkitTests.test_post_sudo_unavailable) ... ok
+test_post_wrong_serial (__main__.ToolkitTests.test_post_wrong_serial) ... ok
+test_remote_backing_actual_shell (__main__.ToolkitTests.test_remote_backing_actual_shell) ... ok
+test_remote_health_actual_shell (__main__.ToolkitTests.test_remote_health_actual_shell) ... ok
+test_remote_modem_actual_shell (__main__.ToolkitTests.test_remote_modem_actual_shell) ... ok
+test_resize_changed_tree_rejected (__main__.ToolkitTests.test_resize_changed_tree_rejected) ... ok
+test_startup_inventory (__main__.ToolkitTests.test_startup_inventory) ... ok
+test_suspicious_file (__main__.ToolkitTests.test_suspicious_file) ... Live inventory: 2 paths; 0 new; 0 missing. Generated host keys may be normal.
+REVIEW new startup/config path: '/etc/init.d/new'
+Live inventory: 3 paths; 1 new; 0 missing. Generated host keys may be normal.
+root: 2 entries; 54 file bytes; 2 text candidates; 1 manifest files
 ok
 test_wrong_device_rejected (__main__.ToolkitTests.test_wrong_device_rejected) ... ok
 
 ----------------------------------------------------------------------
-Ran 12 tests in 11.973s
+Ran 26 tests in 36.898s
 
-OK
+OK (skipped=1)

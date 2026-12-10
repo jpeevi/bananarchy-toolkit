@@ -1,11 +1,39 @@
 #!/usr/bin/env python3
-"""Compare live startup-path inventory with offline manifest. No remote code execution."""
-import sys
+"""Evaluate startup inventory and hash output; no remote execution."""
+import argparse, re, sys
 from pathlib import Path
-expected={line.rstrip('\n').split('  ',1)[1] for line in Path(sys.argv[1]).read_text().splitlines() if '  ' in line}
-actual={line for line in Path(sys.argv[2]).read_text().splitlines() if line.startswith('/')}
-# Some expected files are hardlinks or generated runtime configs; differences are leads, not malware proof.
-new=sorted(actual-expected)
-for x in new: print('REVIEW unexpected or unmanifested startup/config file:',repr(x))
-print(f'Live inventory: {len(actual)} paths; {len(new)} require review. Host keys generated at boot may be normal.')
-sys.exit(2 if new or not actual else 0)
+
+
+def inventory(baseline, live):
+    expected=set(baseline.read_text().splitlines())
+    actual=set(live.read_text().splitlines())
+    if not actual or any(not x.startswith('/') for x in actual):
+        print('INCOMPLETE: invalid or empty live startup inventory'); return 2
+    new=sorted(actual-expected); missing=sorted(expected-actual)
+    for x in new: print('REVIEW new startup/config path:',repr(x))
+    for x in missing: print('REVIEW missing startup/config path:',repr(x))
+    print(f'Live inventory: {len(actual)} paths; {len(new)} new; {len(missing)} missing. Generated host keys may be normal.')
+    return 2 if new or missing else 0
+
+
+def hashes(manifest, report):
+    expected={line.split('  ',1)[1] for line in manifest.read_text().splitlines()}
+    ok=set(); failed=set()
+    for line in report.read_text(errors='replace').splitlines():
+        for suffix, dest in ((': OK',ok),(': FAILED',failed),(': FAILED open or read',failed)):
+            if line.endswith(suffix) and line[:-len(suffix)] in expected:
+                dest.add(line[:-len(suffix)]); break
+    if failed:
+        print(f'FAIL: {len(failed)} listed files mismatched or could not be read'); return 1
+    if not expected or ok!=expected:
+        print(f'INCOMPLETE: only {len(ok)}/{len(expected)} listed files confirmed'); return 2
+    print(f'All {len(ok)} listed file hashes confirmed'); return 0
+
+
+def main():
+    p=argparse.ArgumentParser(); p.add_argument('mode',choices=['inventory','hashes']); p.add_argument('baseline',type=Path); p.add_argument('live',type=Path); a=p.parse_args()
+    return (inventory if a.mode=='inventory' else hashes)(a.baseline,a.live)
+
+if __name__=='__main__':
+    try: sys.exit(main())
+    except (OSError,ValueError,IndexError) as e: print('INCOMPLETE: '+str(e)); sys.exit(2)
