@@ -137,11 +137,35 @@ done
 SH
 }
 serial_script(){ cat <<'SH'
+# Collect labelled serial sources, not the ADB transport identifier.
 for f in /proc/device-tree/serial-number /sys/firmware/devicetree/base/serial-number; do
- if [ -r "$f" ]; then tr -d '\000\r\n' < "$f"; printf '\n'; exit 0; fi
+ if [ -r "$f" ]; then
+  v=$(tr -d '\000\r\n' < "$f") && [ -n "$v" ] && printf 'dt=%s\n' "$v"
+  break
+ fi
 done
-if command -v getprop >/dev/null 2>&1; then getprop ro.serialno; else exit 2; fi
+if [ -r /proc/cmdline ]; then
+ awk '{for(i=1;i<=NF;i++) if($i ~ /^androidboot[.]serialno=/) {sub(/^androidboot[.]serialno=/,"",$i); print "cmdline=" $i}}' /proc/cmdline
+fi
+if command -v getprop >/dev/null 2>&1; then
+ v=$(getprop ro.boot.serialno) && [ -n "$v" ] && printf 'bootprop=%s\n' "$v"
+fi
+exit 0
 SH
+}
+valid_serial(){ [[ $1 =~ ^[a-zA-Z0-9._:-]+$ && ${#1} -le 128 && ${1,,} != unknown && ${1,,} != none && ! $1 =~ ^0+$ ]]; }
+# Only exact agreement with the bootloader's explicit serialno is evidence of a binding.
+# Disagreement between different subsystems is not proof of a different physical phone.
+serial_binding(){
+ local recorded=$1 evidence=$2 line value matched=0 conflict=0
+ valid_serial "$recorded" || return 2
+ while IFS= read -r line; do
+   [[ -n $line ]] || continue
+   case "$line" in dt=*|cmdline=*|bootprop=*) value=${line#*=};; *) conflict=1; continue;; esac
+   if ! valid_serial "$value"; then conflict=1; continue; fi
+   if [[ $value == "$recorded" ]]; then matched=1; else conflict=1; fi
+ done <<<"$evidence"
+ ((matched && ! conflict)) || return 2
 }
 # Only execute read-only fixed commands as root on the phone. Never escalate on the host.
 # If the user has no passwordless sudo, report missing evidence rather than prompting for a password in a data stream.
@@ -221,17 +245,26 @@ health(){
  say 'INCOMPLETE: health or kernel review pending'; return 2
 }
 post(){
- local failed=0 incomplete=0 want got live flashed hr=0 rc=0
+ local failed=0 incomplete=0 want got live flashed recorded= bound=0 hr=0 rc=0
  [[ -s $RUN/version && -s $RUN/manifest.sha256 && -f $RUN/startup-paths.txt && -s $RUN/flashed-serial ]] || die 'No completed flash record and pre-install evidence in this run'
  IFS= read -r flashed < "$RUN/flashed-serial"
  [[ $flashed =~ ^[a-zA-Z0-9._:-]+$ ]] || die 'Invalid recorded Fastboot serial'
  say 'POST-INSTALL CHECKS: connect phone by USB; allow desktop to boot. No automatic trust of new SSH keys.'
  remote_setup post
  if ! identity_live; then say 'VERDICT: VERIFICATION INCOMPLETE — live Argon identity not confirmed'; return 2; fi
- if [[ $TRANSPORT == adb ]]; then live=$ASERIAL; else live=$(remote "$(serial_script)") || live=''; fi
- if [[ -z $live ]]; then say 'VERDICT: VERIFICATION INCOMPLETE — live serial unavailable; cannot bind to flashed device'; return 2; fi
- if [[ $live != "$flashed" ]]; then say 'VERDICT: FAILED — live serial differs from flashed serial (or incompatible serial representation); no further checks'; return 1; fi
- say 'Live serial matches recorded Fastboot serial.'
+ # Old run directories remain usable, but cannot establish the new binding without serialno evidence.
+ if [[ -s $RUN/flashed-serialno ]]; then IFS= read -r recorded < "$RUN/flashed-serialno" || recorded=''; fi
+ say "Recorded Fastboot transport serial: $flashed; bootloader serialno: ${recorded:-unavailable}"
+ if [[ $TRANSPORT == adb ]]; then say "Live ADB transport serial (diagnostic only): $ASERIAL"; fi
+ live=$(remote "$(serial_script)") || live=''
+ say "Live boot identity evidence: ${live:-unavailable}"
+ if serial_binding "$recorded" "$live"; then
+   bound=1; say 'Live boot serial evidence matches recorded Fastboot serialno (not independent attestation).'
+ else
+   incomplete=1
+   say 'INCOMPLETE: flashed-device binding unproven; remaining read-only checks concern the connected Argon only.'
+   say 'Any differences or failures below are not attributable to the flashed device.'
+ fi
  IFS= read -r want < "$RUN/version"
  got=$(remote 'cat /etc/os-release; uname -m; cat /proc/self/mountinfo; lsblk; df -h / /boot') || { say 'VERDICT: VERIFICATION INCOMPLETE — post-install connection failed'; return 2; }
  say "$got"
@@ -261,13 +294,18 @@ post(){
  rc=0; health || rc=$?; case "$rc" in 1) failed=1;; 0) ;; *) incomplete=1;; esac
  rc=0; modem || rc=$?; case "$rc" in 1) failed=1;; 0) ;; *) incomplete=1;; esac
  say 'Device-reported evidence is not independent attestation.'
+ if (( ! bound )); then
+   say "Connected-device diagnostic flags: failure=$failed incomplete=$incomplete (not attributed to flashed device)."
+   say 'VERDICT: VERIFICATION INCOMPLETE — flashed-device binding unproven; review connected-device diagnostics.'
+   return 2
+ fi
  ((failed==0)) || { say 'VERDICT: FAILED (identity, content or device-health mismatch)'; return 1; }
  say "Post-check flags: additional incomplete/review=$incomplete"
  say 'VERDICT: VERIFICATION INCOMPLETE — full raw readback, offline fsck and independent attestation unavailable.'
  return 2
 }
 install(){
- local rom=$1 sha=$2 original_serial
+ local rom=$1 sha=$2 original_serial serialno
  identify; original_serial=$SERIAL
  prepare "$rom" "$sha" "$CAP"
  [[ -n $sha ]] || { say 'No trusted checksum: authenticity not established.'; confirm UNVERIFIED-PUBLISHER; }
@@ -276,11 +314,14 @@ install(){
  confirm "INSTALL-$SERIAL"
  # Reidentify after potentially long image preparation and user confirmation.
  identify; [[ $SERIAL == "$original_serial" ]] || die 'Connected device changed'
+ serialno=$(getvar serialno || true)
+ if ! valid_serial "$serialno"; then serialno=''; say 'Bootloader serialno unavailable; later device binding may be incomplete.'; fi
  verify_image
  say 'Beginning destructive operation. Do not disconnect.'
  cmd "${FB[@]}" erase userdata || die 'userdata erase failed; no flash/reboot attempted'
  cmd "${FB[@]}" flash userdata "$IMAGE" || die 'Flash failed; remain in Fastboot; do not boot partial image'
  cmd "${FB[@]}" erase system || die 'system erase failed; no reboot attempted'
+ printf '%s\n' "$serialno" > "$RUN/flashed-serialno"
  printf '%s\n' "$SERIAL" > "$RUN/flashed-serial"
  cmd "${FB[@]}" reboot || die 'Reboot command failed; flash record retained for repeat post-check'
  say 'Flash/erase acknowledged by Fastboot; not an installation verification.'
