@@ -1,12 +1,14 @@
-Bananarchy ROM Toolkit v1.2.1 — verification record
-Actual final run: ./run-tests.sh as an ordinary user, Python 3.13.5; exit status 0.
-34 passed, 0 failed, 1 skipped (35 total). The two added tests exercise the 12 GB guard immediately below and exactly at the threshold; insufficient space prevents staging and all device writes.
-Synthetic disk capacity is confined to private per-test mock PATH directories. Physical low-space filesystem behavior was not tested. The production shell script and both production Python helpers were byte-for-byte compared against their v1.2 base and remain unchanged.
-An initial run was stopped by the execution tool time limit, not by an observed assertion failure. The final full rerun completed successfully.
-Real filesystem integration skipped: mkfs.ext4, e2fsck, resize2fs and guestfish unavailable in this environment. Real resize, forced resize, physical device flashing, real transports, modem operation and cross-transport serial binding remain unverified. Python 3.10 and the user’s Python 3.14.4 runtime were not tested in this run. No production-readiness claim.
+Bananarchy ROM Toolkit v1.2.2 — verification record
+Actual final run: ./run-tests.sh as ordinary user, system Python 3.13.5, exit status 0.
+38 passed, 0 failed, 1 skipped (39 total). All four new ADB regression cases passed.
+Cold-server reproduction against the unmodified v1.2.1 shell script: the new cold-start pipeline test timed out after 20 seconds. The same test completed against v1.2.2 while the detached mock daemon remained alive. Existing-server, enumeration-failure and post-install lock-release tests also passed.
+The mock daemon uses actual detached processes and inherited file descriptors; it does not launch a real ADB server. The initial targeted run with a different PATH timed out; the final targeted and full runs used the system Python PATH and completed.
+Real filesystem integration skipped here: required tools are unavailable. The user previously reported 35/35 tests passing on the laptop (Python 3.14.4; real normal EXT4 shrink) on v1.2.1. That is user-reported evidence for the previous version, not an independently executed v1.2.2 test. Both production Python helpers and the resize and Fastboot write workflows are unchanged.
+Real cold ADB startup with tee/xclip, real transport/serial binding, physical flashing and post-install verification remain unverified for this revision. ROM security findings and publisher authenticity remain separate blockers for installation. No production-readiness claim.
 
-Test log: /tmp/bananarchy-v121-state/bananarchy-toolkit/test-logs/tests-20261210-140750-ttsPvF.log
-Bananarchy toolkit v1.2.1 local tests
+Full current runner output:
+Test log: /tmp/bananarchy-v122-state/bananarchy-toolkit/test-logs/tests-20261210-144757-WnIw71.log
+Bananarchy toolkit v1.2.2 local tests
 Python 3.13.5
 + bash -n (both shell scripts)
 + Compile Python source (no bytecode written)
@@ -22,13 +24,16 @@ Real filesystem dependencies:
 Real filesystem integration will be skipped; Ubuntu/Debian packages: e2fsprogs libguestfs-tools.
 + python3 -u tests.py
 test_real_resize_and_partition_bytes (__main__.RealFilesystemTests.test_real_resize_and_partition_bytes) ... skipped 'real e2fsprogs/libguestfs unavailable'
-test_archive_rejects_traversal (__main__.ToolkitTests.test_archive_rejects_traversal) ... Input SHA-256: 35feb0268386ef418416456eaefc1e7d764b0acd23d962550cf2857c0a31ed95
+test_archive_rejects_traversal (__main__.ToolkitTests.test_archive_rejects_traversal) ... Input SHA-256: b1386e380ce637d03a647b1b42a62db21547095d5bf891d04f4ec629175594e4
 AUTHENTICITY UNVERIFIED: no independently trusted SHA-256 supplied
 ok
 test_cancel_clean (__main__.ToolkitTests.test_cancel_clean) ... ok
 test_check_good_and_bad (__main__.ToolkitTests.test_check_good_and_bad) ... ok
 test_clean_allowlist (__main__.ToolkitTests.test_clean_allowlist) ... ok
 test_detect (__main__.ToolkitTests.test_detect) ... ok
+test_detect_adb_cold_pipeline (__main__.ToolkitTests.test_detect_adb_cold_pipeline) ... ok
+test_detect_adb_failure_still_reports_fastboot (__main__.ToolkitTests.test_detect_adb_failure_still_reports_fastboot) ... ok
+test_detect_adb_running_pipeline (__main__.ToolkitTests.test_detect_adb_running_pipeline) ... ok
 test_flash_failure_stops (__main__.ToolkitTests.test_flash_failure_stops) ... ok
 test_install_post_attempt (__main__.ToolkitTests.test_install_post_attempt) ... ok
 test_insufficient_storage_blocks_check_and_install (__main__.ToolkitTests.test_insufficient_storage_blocks_check_and_install) ... ok
@@ -38,11 +43,12 @@ ok
 test_mock_resize_and_content_check (__main__.ToolkitTests.test_mock_resize_and_content_check) ... ok
 test_noncompact_partition_tamper (__main__.ToolkitTests.test_noncompact_partition_tamper) ... MBR: boot start=2048 sectors=8192; root start=10240 sectors=16384; image=13631488 bytes
 EXT label='pmOS_boot', blocks=1024, block size=4096
-+ ('e2fsck', '-f', '-n', '/tmp/tmpnndt4faf/parts/boot.fs')
++ ('e2fsck', '-f', '-n', '/tmp/tmpqt8coa3o/parts/boot.fs')
 EXT label='pmOS_root', blocks=2048, block size=4096
-+ ('e2fsck', '-f', '-n', '/tmp/tmpnndt4faf/parts/root.fs')
++ ('e2fsck', '-f', '-n', '/tmp/tmpqt8coa3o/parts/root.fs')
 MBR: boot start=2048 sectors=8192; root start=10240 sectors=16384; image=13631488 bytes
 ok
+test_post_adb_cold_daemon_releases_lock (__main__.ToolkitTests.test_post_adb_cold_daemon_releases_lock) ... ok
 test_post_adb_uses_boot_identity_not_transport_serial (__main__.ToolkitTests.test_post_adb_uses_boot_identity_not_transport_serial) ... ok
 test_post_conflicting_serial_sources (__main__.ToolkitTests.test_post_conflicting_serial_sources) ... ok
 test_post_hash_mismatch (__main__.ToolkitTests.test_post_hash_mismatch) ... ok
@@ -72,8 +78,8 @@ ok
 test_wrong_device_rejected (__main__.ToolkitTests.test_wrong_device_rejected) ... ok
 
 ----------------------------------------------------------------------
-Ran 35 tests in 36.013s
+Ran 39 tests in 40.242s
 
 OK (skipped=1)
-Test log: /tmp/bananarchy-v121-state/bananarchy-toolkit/test-logs/tests-20261210-140750-ttsPvF.log
+Test log: /tmp/bananarchy-v122-state/bananarchy-toolkit/test-logs/tests-20261210-144757-WnIw71.log
 Test suite completed. Review the unittest summary for skipped tests; hardware is not tested.

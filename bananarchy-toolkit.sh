@@ -88,6 +88,18 @@ prepare(){
  say "Review findings in $RUN/findings.txt. Heuristics are not a safety guarantee."
 }
 verify_image(){ local now; now=$(sha256sum -- "$IMAGE"); [[ ${now%% *} == "$EXPECTED" ]] || die 'Prepared image changed'; [[ $(stat -c %s "$IMAGE") -le $CAP ]] || die 'Prepared image exceeds current capacity'; }
+# ADB enumeration may launch a detached daemon. Keep it off the logging pipes
+# and close the saved output fds (3/4) and device-operation lock (9) in the child.
+# Replay stdout/stderr separately so callers can still parse the device list.
+adb_list(){
+ local out err rc=0
+ out=$(mktemp "$RUN/adb-enumeration-XXXXXX.stdout") || return 1
+ err=$(mktemp "$RUN/adb-enumeration-XXXXXX.stderr") || return 1
+ timeout 15 adb devices -l </dev/null >"$out" 2>"$err" 3>&- 4>&- 9>&- || rc=$?
+ cat -- "$err" >&2 || return 1
+ cat -- "$out" || return 1
+ return "$rc"
+}
 # Remote transport. SSH uses per-install known_hosts, not the global known_hosts or bypassed checking.
 remote_setup(){
  local action=${1:-diagnostics}; ask 'Transport [ssh/adb] (default ssh): '; local mode=${REPLY:-ssh}
@@ -100,13 +112,17 @@ remote_setup(){
    REMOTE_TTY=(ssh -t -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o StrictHostKeyChecking=ask -o ForwardAgent=no -o ClearAllForwardings=yes -o "UserKnownHostsFile=$RUN/known_hosts" -p "$port" "$target")
    TRANSPORT=ssh
  elif [[ $mode == adb ]]; then
-   need adb; local listing; listing=$(timeout 15 adb devices -l) || die 'ADB enumeration failed'; say "$listing"
+   need adb; local listing; listing=$(adb_list) || die 'ADB enumeration failed'; say "$listing"
    mapfile -t adbs < <(awk '$2=="device" {print $1}' <<<"$listing")
    [[ ${#adbs[@]} == 1 && ${adbs[0]} =~ ^[A-Za-z0-9._-]+$ ]] || die 'Connect one authorized USB ADB device (network ADB not supported)'
    ASERIAL=${adbs[0]}; REMOTE=(adb -s "$ASERIAL" shell -T); REMOTE_TTY=(adb -s "$ASERIAL" shell -t); TRANSPORT=adb
  else die 'Unsupported transport'; fi
 }
-remote(){ timeout 600 "${REMOTE[@]}" "$@"; }
+remote(){
+ if [[ $TRANSPORT == adb ]]; then
+   timeout 600 "${REMOTE[@]}" "$@" 3>&- 4>&- 9>&-
+ else timeout 600 "${REMOTE[@]}" "$@"; fi
+}
 identity_live(){
  local compatible
  compatible=$(remote 'tr "\000" "\n" </proc/device-tree/compatible 2>/dev/null || tr "\000" "\n" </sys/firmware/devicetree/base/compatible 2>/dev/null') || return 1
@@ -387,7 +403,7 @@ main(){
  trap 'rc=$?; trap - EXIT; exec 1>&3 2>&4 3>&- 4>&-; wait "$log_pid" || :; exit "$rc"' EXIT
  say "Verbose log: $logfile"
  case "$action" in
- detect) if command -v fastboot >/dev/null; then timeout 15 fastboot devices -l || true; fi; if command -v adb >/dev/null; then timeout 15 adb devices -l || true; fi; if command -v fastboot >/dev/null && timeout 15 fastboot devices | grep -q fastboot; then identify; else say "No Fastboot device; ADB detection is shown above."; fi;;
+ detect) if command -v fastboot >/dev/null; then timeout 15 fastboot devices -l || true; fi; if command -v adb >/dev/null; then adb_list || say "WARNING: ADB enumeration failed" >&2; fi; if command -v fastboot >/dev/null && timeout 15 fastboot devices | grep -q fastboot; then identify; else say "No Fastboot device; ADB detection is shown above."; fi;;
  check) [[ $# -ge 1 && $# -le 2 ]] || die 'Supply ROM [SHA256]'; prepare "$1" "${2:-}" 0;;
  prepare) [[ $# -ge 1 && $# -le 2 ]] || die 'Supply ROM [SHA256]'; identify; prepare "$1" "${2:-}" "$CAP";;
  install) [[ $# -ge 1 && $# -le 2 ]] || die 'Supply ROM [SHA256]'; install "$1" "${2:-}";;
@@ -395,7 +411,7 @@ main(){
  post) post;;
  modem|health) remote_setup; identity_live || die 'Live target not verified'; "$action";;
  reboot) identify; confirm "REBOOT-$SERIAL"; cmd "${FB[@]}" reboot;;
- adb-fastboot) remote_setup; [[ $TRANSPORT == adb ]] || die 'Select adb'; identity_live || die 'Live target not verified'; confirm "BOOTLOADER-$ASERIAL"; cmd adb -s "$ASERIAL" reboot bootloader; say 'Enter visible LK2nd Fastboot menu if necessary; then select install.';;
+ adb-fastboot) remote_setup; [[ $TRANSPORT == adb ]] || die 'Select adb'; identity_live || die 'Live target not verified'; confirm "BOOTLOADER-$ASERIAL"; cmd adb -s "$ASERIAL" reboot bootloader 3>&- 4>&- 9>&-; say 'Enter visible LK2nd Fastboot menu if necessary; then select install.';;
  *) usage; die 'Unknown action';;
  esac
 }

@@ -15,7 +15,7 @@ mkdir -p -- "$STATE"
 LOG=$(mktemp "$STATE/tests-$(date +%Y%m%d-%H%M%S)-XXXXXX.log")
 printf 'Test log: %s\n' "$LOG"
 run(){
-  printf 'Bananarchy toolkit v1.2.1 local tests\n'
+  printf 'Bananarchy toolkit v1.2.2 local tests\n'
   python3 --version || return 1
   printf '+ bash -n (both shell scripts)\n'
   bash -n bananarchy-toolkit.sh || return 1

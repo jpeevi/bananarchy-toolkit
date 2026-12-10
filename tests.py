@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic regression tests and opt-in-by-availability real filesystem integration."""
-import errno, hashlib, io, os, pathlib, pty, select, shutil, struct, subprocess, sys, tarfile, tempfile, time, unittest, zipfile
+import errno, hashlib, io, os, pathlib, pty, select, shutil, signal, struct, subprocess, sys, tarfile, tempfile, time, unittest, zipfile
 import rom_inspect as ri
 BASE=pathlib.Path(__file__).resolve().parent
 M=1024**2
@@ -22,7 +22,7 @@ def image(path,root_mib=8):
             s=bytearray(1024); struct.pack_into('<I',s,4,n*512//4096); struct.pack_into('<I',s,24,2); s[56:58]=b'\x53\xef'; s[120:120+len(label)]=label; f.seek(start*512+1024); f.write(s)
 
 MOCK=r'''#!/usr/bin/env python3
-import os,sys,pathlib,shutil,struct,subprocess
+import os,sys,pathlib,shutil,struct,subprocess,time
 n=pathlib.Path(sys.argv[0]).name; a=sys.argv[1:]; e=os.environ
 with open(e['MOCK_LOG'],'a') as f:f.write(n+' '+ ' '.join(a)+'\n')
 if n=='df':
@@ -46,7 +46,28 @@ if n=='fastboot':
  if a[0]=='flash' and e.get('MOCK_FLASH_FAIL'):print('FAILED',file=sys.stderr);sys.exit(1)
  print('OKAY');sys.exit(0)
 if n=='adb':
- if a[0]=='devices':print('List of devices attached\nADBTRANSPORT device usb:1-1');sys.exit(0)
+ if a[0]=='devices':
+  if e.get('MOCK_ADB_ENUM_FAIL'):print('mock ADB enumeration error',file=sys.stderr);sys.exit(1)
+  if e.get('MOCK_ADB_DAEMON'):
+   pidfile=pathlib.Path(e['MOCK_ADB_DAEMON'])
+   if not pidfile.exists():
+    pid=os.fork()
+    if pid==0:
+     os.setsid()
+     # Simulate a detached daemon retaining inherited descriptors, including
+     # the toolkit's saved output fds and any logging/stdout pipe.
+     os.dup2(1,10); os.dup2(2,11)
+     with open(os.devnull,'r+b',buffering=0) as null:
+      for fd in (0,1,2):os.dup2(null.fileno(),fd)
+     # Record inherited descriptors inside the daemon, avoiding host ptrace restrictions.
+     inherited=[]
+     for fd in pathlib.Path('/proc/self/fd').iterdir():
+      try: inherited.append(os.readlink(fd))
+      except FileNotFoundError: pass
+     pidfile.with_suffix('.fds').write_text('\n'.join(inherited))
+     time.sleep(90);os._exit(0)
+    pidfile.write_text(str(pid));print('* daemon started successfully',file=sys.stderr)
+  print('List of devices attached\nADBTRANSPORT device usb:1-1');sys.exit(0)
  if a[:4]==['-s','ADBTRANSPORT','shell','-T']:os.execv(str(pathlib.Path(sys.argv[0]).with_name('ssh')),['ssh',a[-1]])
  sys.exit(97)
 if n=='e2fsck':
@@ -97,7 +118,12 @@ class ToolkitTests(unittest.TestCase):
     for n in ('fastboot','adb','e2fsck','resize2fs','guestfish','clamscan','ssh','df'):
         p=self.bin/n;p.write_text(MOCK);p.chmod(0o755)
     self.log=self.p/'commands';self.env=dict({k:v for k,v in os.environ.items() if not k.startswith('MOCK_')},MOCK_DF_AVAILABLE='24000000000',PATH=str(self.bin)+':'+os.environ['PATH'],XDG_STATE_HOME=str(self.p/'state'),MOCK_LOG=str(self.log),MOCK_ROOT=str(self.p/'root.tar'),MOCK_BOOT=str(self.p/'boot.tar'))
- def tearDown(self): self.t.cleanup()
+ def tearDown(self):
+    pidfile=self.p/'adb-daemon.pid'
+    if pidfile.exists():
+        try: os.kill(int(pidfile.read_text()),signal.SIGTERM)
+        except ProcessLookupError: pass
+    self.t.cleanup()
  def invoke(self,*a,extra=None):
     return subprocess.run([str(BASE/'bananarchy-toolkit.sh'),*map(str,a)],env={**self.env,**(extra or {})},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=120)
  def interactive(self,args,replies,extra=None):
@@ -177,6 +203,33 @@ class ToolkitTests(unittest.TestCase):
     r=self.invoke('clean',extra={'MOCK_WRONG':'1'});self.assertNotEqual(r.returncode,0,r.stdout);self.assertNotIn('erase userdata',self.commands())
  def test_detect(self):
     r=self.invoke('detect');self.assertEqual(r.returncode,0,r.stdout);self.assertIn('userdata=1474205184',r.stdout)
+ def adb_pipeline(self):
+    # Real pipe + tee: EOF must arrive while the detached mock daemon lives.
+    pidfile=self.p/'adb-daemon.pid'
+    env={**self.env,'MOCK_ADB_DAEMON':str(pidfile)}
+    r=subprocess.run(['bash','-o','pipefail','-c','"$1" detect 2>&1 | tee "$2"','bash',str(BASE/'bananarchy-toolkit.sh'),str(self.p/'pipeline.log')],env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=20)
+    self.assertEqual(r.returncode,0,r.stdout);self.assertIn('userdata=1474205184',r.stdout)
+    self.assertIn('ADBTRANSPORT device',r.stdout);self.assertEqual((self.p/'pipeline.log').read_text(),r.stdout)
+    pid=int(pidfile.read_text());os.kill(pid,0)
+    return r.stdout,pid
+ def test_detect_adb_cold_pipeline(self):
+    out,pid=self.adb_pipeline();self.assertIn('daemon started successfully',out)
+    fds=self.p/'adb-daemon.fds'
+    self.assertFalse(any(f.startswith('pipe:') for f in fds.read_text().splitlines()),'daemon inherited an output pipe')
+ def test_detect_adb_running_pipeline(self):
+    _,pid=self.adb_pipeline();out,again=self.adb_pipeline()
+    self.assertEqual(pid,again);self.assertNotIn('daemon started successfully',out)
+ def test_detect_adb_failure_still_reports_fastboot(self):
+    r=self.invoke('detect',extra={'MOCK_ADB_ENUM_FAIL':'1'})
+    self.assertEqual(r.returncode,0,r.stdout);self.assertIn('userdata=1474205184',r.stdout)
+    self.assertIn('mock ADB enumeration error',r.stdout);self.assertIn('WARNING: ADB enumeration failed',r.stdout)
+ def test_post_adb_cold_daemon_releases_lock(self):
+    replies=self.install_replies()[:3]+[('Transport [ssh/adb]','adb')]
+    rc,out=self.interactive(['install',self.rom,self.sha],replies,{'MOCK_ADB_DAEMON':str(self.p/'adb-daemon.pid')})
+    self.assertEqual(rc,2,out);self.assertIn('Manifest comparison passed',out)
+    pid=int((self.p/'adb-daemon.pid').read_text());os.kill(pid,0)
+    lock=self.p/'state'/'bananarchy-toolkit'/'device.lock'
+    self.assertEqual(subprocess.run(['flock','-n',str(lock),'true']).returncode,0,'daemon retained device-operation lock')
  def test_cancel_clean(self):
     rc,out=self.interactive(['clean'],[('Type ERASE-TESTSERIAL','NO')]);self.assertNotEqual(rc,0,out);self.assertNotIn('erase userdata',self.commands())
  def test_clean_allowlist(self):
