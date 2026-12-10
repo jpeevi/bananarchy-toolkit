@@ -108,9 +108,9 @@ remote_setup(){
    [[ $target =~ ^[A-Za-z0-9_.-]+@[A-Za-z0-9.-]+$ && $target != -* ]] || die 'Invalid SSH destination'
    ask 'SSH port [22]: '; local port=${REPLY:-22}; [[ $port =~ ^[0-9]{1,5}$ ]] && ((10#$port>=1 && 10#$port<=65535)) || die 'Invalid port'
    say 'Verify the phone SSH fingerprint before accepting it. New clean installs generate new keys.'
-   REMOTE=(ssh -T -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o StrictHostKeyChecking=ask -o ForwardAgent=no -o ClearAllForwardings=yes -o "UserKnownHostsFile=$RUN/known_hosts" -p "$port" "$target")
-   REMOTE_TTY=(ssh -t -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o StrictHostKeyChecking=ask -o ForwardAgent=no -o ClearAllForwardings=yes -o "UserKnownHostsFile=$RUN/known_hosts" -p "$port" "$target")
-   TRANSPORT=ssh
+   REMOTE=(ssh -T -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o StrictHostKeyChecking=ask -o ForwardAgent=no -o ClearAllForwardings=yes -o "UserKnownHostsFile=$RUN/known_hosts" -p "$port" "$target")
+   REMOTE_TTY=(ssh -tt -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o StrictHostKeyChecking=ask -o ForwardAgent=no -o ClearAllForwardings=yes -o "UserKnownHostsFile=$RUN/known_hosts" -p "$port" "$target")
+   TRANSPORT=ssh; SSH_TARGET=$target; SSH_PORT=$port
  elif [[ $mode == adb ]]; then
    need adb; local listing; listing=$(adb_list) || die 'ADB enumeration failed'; say "$listing"
    mapfile -t adbs < <(awk '$2=="device" {print $1}' <<<"$listing")
@@ -260,8 +260,50 @@ health(){
  if [[ $rc == 0 && $kr == 0 ]] && grep -Fxq 'BANANARCHY_SERVICE_STATUS=0' <<<"$services" && grep -Fxq 'BANANARCHY_KERNEL_STATUS=0' <<<"$logs"; then return 0; fi
  say 'INCOMPLETE: health or kernel review pending'; return 2
 }
+# Sensitive interactive sudo/passwd output goes directly to the real terminal,
+# never through the persistent log or clipboard pipeline. Each invocation opens
+# a new SSH connection, with the same per-install trusted host key.
+security_command(){
+ local action=$1 recorded=$2 payload quoted command
+ [[ $action == apply || $action == commit || $action == verify ]] && valid_serial "$recorded" || return 1
+ payload=$(cat "$BASE/security-hardening.sh") || return 1
+ quoted="'${payload//\'/\'\\\'\'}'"
+ command="payload=$quoted; if [ \"\$(id -u)\" = 0 ]; then sh -c \"\$payload\" hardening $action \"\$SSH_CONNECTION\" \"\$payload\" '$recorded'; else sudo sh -c \"\$payload\" hardening $action \"\$SSH_CONNECTION\" \"\$payload\" '$recorded'; fi"
+ timeout 600 "${REMOTE_TTY[@]}" "$command" </dev/tty >/dev/tty 2>/dev/tty 3>&- 4>&- 9>&-
+}
+security_stage(){
+ local recorded=$1 evidence
+ if [[ $TRANSPORT != ssh || ${SSH_TARGET:-} != user@172.16.42.1 || ${SSH_PORT:-} != 22 ]]; then
+   say 'INCOMPLETE: hardening requires the normal USB SSH connection user@172.16.42.1:22.'; return 2
+ fi
+ # Non-mutating probe; the privileged stage checks address, interface and route again.
+ if ! remote 'set -f; set -- $SSH_CONNECTION; [ "$#" = 4 ] && [ "$1" = 172.16.42.2 ] && [ "$3" = 172.16.42.1 ] && [ "$4" = 22 ] && ip -o -4 addr show dev usb0 | grep -Eq " inet 172[.]16[.]42[.]1/" && echo BANANARCHY_HARDEN_USB_READY' | grep -Fxq BANANARCHY_HARDEN_USB_READY; then
+   say 'INCOMPLETE: USB-only hardening preflight could not confirm the documented USB link.'; return 2
+ fi
+ if [[ -f $RUN/security-hardening.status ]] && grep -Fxq committed "$RUN/security-hardening.status"; then
+   say 'Rechecking previously committed USB-only hardening; sudo may prompt privately.'
+   if security_command verify "$recorded"; then say 'Security hardening verified again.'; return 0; fi
+   say 'INCOMPLETE: committed hardening could not be reverified.'; return 2
+ fi
+ say 'Security hardening is recommended: remove the identified third-party SSH key, restrict SSH to usb0, disable root/debug SSH, and change the default password.'
+ say 'Keep Wi-Fi/mobile data disconnected. A five-minute rollback watchdog protects an uncommitted configuration; do not reboot during this transaction.'
+ say 'Sudo and password prompts go directly to the terminal and are intentionally excluded from logs.'
+ ask 'Type HARDEN-USB to apply USB-only security hardening (Enter skips): '
+ if [[ $REPLY != HARDEN-USB ]]; then say 'INCOMPLETE: security hardening declined/skipped; original SSH exposure may remain.'; return 2; fi
+ evidence=$(remote "$(serial_script)") || return 2
+ serial_binding "$recorded" "$evidence" || { say 'INCOMPLETE: device binding changed; no hardening attempted.'; return 2; }
+ printf '%s\n' pending > "$RUN/security-hardening.status"
+ if ! security_command apply "$recorded"; then say 'INCOMPLETE: hardening apply failed; inspect private terminal and phone rollback state. Do not enable other networks.'; return 2; fi
+ evidence=$(remote "$(serial_script)") || { say 'INCOMPLETE: USB reconnection failed; watchdog should roll back pending changes.'; return 2; }
+ serial_binding "$recorded" "$evidence" || { say 'INCOMPLETE: fresh connection identity unproven; do not commit; watchdog should roll back.'; return 2; }
+ if ! security_command commit "$recorded"; then say 'INCOMPLETE: security commit/password change failed; inspect phone rollback state.'; return 2; fi
+ printf '%s\n' committed > "$RUN/security-hardening.status"
+ if ! security_command verify "$recorded"; then say 'INCOMPLETE: hardening committed but fresh-session verification failed; use local console if necessary.'; return 2; fi
+ say 'USB-only SSH hardening verified by fresh connection. Reboot persistence and non-USB connectivity tests remain unverified.'
+ return 0
+}
 post(){
- local failed=0 incomplete=0 want got live flashed recorded= bound=0 hr=0 rc=0
+ local failed=0 incomplete=0 want got live flashed recorded= bound=0 hr=0 rc=0 backing_ok=0 inventory_mode=inventory
  [[ -s $RUN/version && -s $RUN/manifest.sha256 && -f $RUN/startup-paths.txt && -s $RUN/flashed-serial ]] || die 'No completed flash record and pre-install evidence in this run'
  IFS= read -r flashed < "$RUN/flashed-serial"
  [[ $flashed =~ ^[a-zA-Z0-9._:-]+$ ]] || die 'Invalid recorded Fastboot serial'
@@ -286,7 +328,7 @@ post(){
  say "$got"
  if ! grep -Eq '^ID="?bananarchy"?$' <<<"$got" || { ! grep -Fxq "VERSION_ID=$want" <<<"$got" && ! grep -Fxq "VERSION_ID=\"$want\"" <<<"$got"; }; then say 'FAIL: release identity mismatch'; failed=1; fi
  if ! grep -Eq '^armv[67]l$' <<<"$got"; then say 'FAIL: live architecture mismatch'; failed=1; fi
- if ! remote "$(backing_script)"; then say 'Internal userdata backing not verified'; incomplete=1; fi
+ if remote "$(backing_script)"; then backing_ok=1; else say 'Internal userdata backing not verified'; incomplete=1; fi
  say 'Comparing immutable file hashes using read-only privileged access (verbose per file).'
  privileged 'sha256sum -c -; r=$?; printf "\nBANANARCHY_HASH_EXIT=%s\n" "$r"; exit "$r"' < "$RUN/manifest.sha256" > "$RUN/post-hashes.txt" 2>&1 || hr=$?
  cat "$RUN/post-hashes.txt"
@@ -303,8 +345,13 @@ post(){
    incomplete=1
  fi
  rm -f -- "$RUN/post-config.tar"
+ # Never mutate an unbound device or one with confirmed baseline mismatches.
+ if (( bound && backing_ok && ! failed )); then
+   if [[ $hr != 0 || $rc != 0 ]]; then say 'WARNING: original immutable hash verification was incomplete; hardening is not ROM attestation.'; fi
+   if security_stage "$recorded"; then inventory_mode=inventory-hardened; else incomplete=1; fi
+ else say 'INCOMPLETE: security hardening not attempted (binding, backing or baseline verification failed).'; incomplete=1; fi
  if privileged 'for p in /etc/init.d /etc/modprobe.d /etc/local.d /usr/local /etc/ssh; do if [ -d "$p" ]; then find "$p" \( -type f -o -type l \) -print || exit 2; fi; done' > "$RUN/post-startup-paths.txt"; then
-   if ! python3 "$BASE/post_review.py" inventory "$RUN/startup-paths.txt" "$RUN/post-startup-paths.txt"; then incomplete=1; fi
+   if ! python3 "$BASE/post_review.py" "$inventory_mode" "$RUN/startup-paths.txt" "$RUN/post-startup-paths.txt"; then incomplete=1; fi
  else say 'INCOMPLETE: privileged startup inventory unavailable'; incomplete=1; fi
  say 'Post-install filesystem check: live mounts and logs only; offline fsck/readback not supported by this workflow.'
  rc=0; health || rc=$?; case "$rc" in 1) failed=1;; 0) ;; *) incomplete=1;; esac

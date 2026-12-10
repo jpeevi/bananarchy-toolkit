@@ -83,6 +83,19 @@ if n=='clamscan':print('MOCK AV scan');sys.exit(0)
 if n=='ssh':
  c=a[-1]
  if subprocess.run(['sh','-n','-c',c]).returncode:sys.exit(96)
+ if c.startswith('payload='):
+  import re
+  m=re.search(r'hardening (apply|commit|verify) ',c)
+  if not m:sys.exit(95)
+  action=m.group(1)
+  if e.get('MOCK_HARDEN_EXEC'):
+   cp=subprocess.run(['sh','-c',c],env={**e,'SSH_CONNECTION':'172.16.42.2 40000 172.16.42.1 22'})
+   if cp.returncode:sys.exit(cp.returncode)
+  print('MOCK PRIVATE TERMINAL OUTPUT '+action)
+  sys.exit(1 if e.get('MOCK_HARDEN_FAIL')==action else 0)
+ if 'BANANARCHY_HARDEN_USB_READY' in c:
+  if e.get('MOCK_HARDEN_READY'):print('BANANARCHY_HARDEN_USB_READY');sys.exit(0)
+  sys.exit(1)
  if 'serial-number' in c:print(e.get('MOCK_LIVE_EVIDENCE','dt=BOOT123'));sys.exit(0)
  if 'compatible' in c:print('nokia,argon');sys.exit(0)
  if 'cat /etc/os-release' in c:print('ID="bananarchy"\nVERSION_ID="a1205"\narmv7l');sys.exit(0)
@@ -284,6 +297,42 @@ class ToolkitTests(unittest.TestCase):
     rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_MODEM_IDLE':'1'});self.assertEqual(rc,2,out);self.assertIn('cellular registration not established',out)
  def test_post_kernel_failure(self):
     rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_KERNEL_FAIL':'1'});self.assertEqual(rc,1,out);self.assertIn('Kernel/filesystem failure reported',out)
+ def harden_replies(self):
+    return self.install_replies()+[('Type HARDEN-USB','HARDEN-USB')]
+ def test_hardening_explicit_consent_and_fresh_sessions(self):
+    # Execute exact outer command; fake sudo checks payload bytes, never executes them.
+    f=self.bin/'id';f.write_text('#!/bin/sh\nprintf "1000\\n"\n');f.chmod(0o755)
+    f=self.bin/'sudo';f.write_text("""#!/usr/bin/env python3
+import sys,os,pathlib
+args=sys.argv[1:]
+assert len(args)==8 and args[:2]==['sh','-c'] and args[3]=='hardening', args[:2]
+assert args[2]==pathlib.Path(os.environ['HARDEN_SOURCE']).read_text().rstrip('\\n')
+assert args[4] in ('apply','commit','verify') and args[5]=='172.16.42.2 40000 172.16.42.1 22'
+assert args[6]==args[2] and args[7]=='BOOT123'
+""");f.chmod(0o755)
+    rc,out=self.interactive(['install',self.rom,self.sha],self.harden_replies(),{'MOCK_HARDEN_READY':'1','MOCK_HARDEN_EXEC':'1','HARDEN_SOURCE':str(BASE/'security-hardening.sh')})
+    self.assertEqual(rc,2,out);self.assertIn('USB-only SSH hardening verified by fresh connection',out)
+    run=next((self.p/'state'/'bananarchy-toolkit').glob('run-*'));self.assertEqual((run/'security-hardening.status').read_text(),'committed\n')
+    logs=''.join(f.read_text() for f in run.glob('log-*.txt'));self.assertNotIn('MOCK PRIVATE TERMINAL OUTPUT',logs)
+    rc,out=self.interactive(['post',run],self.install_replies()[3:],{'MOCK_HARDEN_READY':'1'})
+    self.assertEqual(rc,2,out);self.assertIn('Security hardening verified again',out);self.assertNotIn('Type HARDEN-USB',out)
+ def test_hardening_decline_never_runs_privileged_stage(self):
+    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies()+[('Type HARDEN-USB','')],{'MOCK_HARDEN_READY':'1'})
+    self.assertEqual(rc,2,out);self.assertIn('declined/skipped',out);self.assertNotIn('payload=',self.commands())
+ def test_hardening_unbound_or_hash_failure_never_mutates(self):
+    for env in ({'MOCK_HARDEN_READY':'1','MOCK_LIVE_EVIDENCE':'dt=OTHER'}, {'MOCK_HARDEN_READY':'1','MOCK_HASH_FAIL':'1'}):
+     rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),env)
+     self.assertIn('security hardening not attempted',out);self.assertNotIn('payload=',self.commands())
+ def test_hardening_apply_failure_never_commits(self):
+    rc,out=self.interactive(['install',self.rom,self.sha],self.harden_replies(),{'MOCK_HARDEN_READY':'1','MOCK_HARDEN_FAIL':'apply'})
+    self.assertEqual(rc,2,out);self.assertIn('hardening apply failed',out);self.assertNotIn('hardening commit ',self.commands())
+    run=next((self.p/'state'/'bananarchy-toolkit').glob('run-*'));self.assertEqual((run/'security-hardening.status').read_text(),'pending\n')
+ def test_hardening_expected_inventory_only(self):
+    import post_review as pr
+    baseline=self.p/'baseline';live=self.p/'live';baseline.write_text('/etc/init.d/test\n')
+    live.write_text(baseline.read_text()+'/etc/init.d/bananarchy-usb-ssh-guard\n/etc/ssh/sshd_config.d/00-bananarchy-usb-only.conf\n')
+    self.assertEqual(pr.inventory(baseline,live,True),0);self.assertEqual(pr.inventory(baseline,live),2)
+    live.write_text(live.read_text()+'/etc/init.d/unknown\n');self.assertEqual(pr.inventory(baseline,live,True),2)
  def test_noncompact_partition_tamper(self):
     w=self.p/'parts';w.mkdir()
     from unittest.mock import patch
@@ -361,6 +410,78 @@ printf '%s\n' "modem.generic.state : $MODEM_STATE" "modem.3gpp.registration-stat
     work2=self.p/'resize2';work2.mkdir()
     r=subprocess.run([sys.executable,str(BASE/'rom_inspect.py'),'prepare',str(large),str(work2),str(304*M),original],env={**self.env,'MOCK_FORCE':'1'},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=180)
     self.assertEqual(r.returncode,0,r.stdout); self.assertIn('tree comparison passed',r.stdout);self.assertIn('retrying forced resize',r.stdout);self.assertLessEqual((work2/'compact.img').stat().st_size,304*M);self.assertEqual(ri.digest(large),original)
+
+class SecurityPolicyTests(unittest.TestCase):
+ """Execute phone policy functions in an isolated tree; no real root/network writes."""
+ def setUp(self):
+    self.tmp=tempfile.TemporaryDirectory(); self.p=pathlib.Path(self.tmp.name); self.root=self.p/'phone'; self.root.mkdir(); self.bin=self.p/'bin';self.bin.mkdir()
+    self.back=self.root/'root/bananarchy-usb-ssh-backup';self.back.mkdir(parents=True)
+    for path in ('etc/ssh/sshd_config.d','etc/init.d','etc/conf.d','etc/skel/.ssh','root/.ssh','home/user/.ssh','proc/device-tree','etc/runlevels/default'):
+        (self.root/path).mkdir(parents=True,exist_ok=True)
+    self.env={**os.environ,'PATH':str(self.bin)+':'+os.environ['PATH'],'FIXROOT':str(self.root),'FIXBACK':str(self.back)}
+    self.script=(BASE/'security-hardening.sh').read_text().rsplit('main "$@"',1)[0]+'\nR=$FIXROOT\nBACK=$FIXBACK\n'
+ def tearDown(self):self.tmp.cleanup()
+ def stub(self,name,body):
+    p=self.bin/name;p.write_text('#!/bin/sh\n'+body+'\n');p.chmod(0o755)
+ def runsh(self,body):
+    return subprocess.run(['sh','-c',self.script+body],env=self.env,capture_output=True,text=True,timeout=10)
+ def test_usb_connection_and_serial_gate(self):
+    self.stub('ip',"case \"$*\" in *'addr show dev usb0'*) echo '2: usb0 inet 172.16.42.1/24';; *'route get 172.16.42.2'*) echo '172.16.42.2 dev usb0';; *) exit 1;; esac")
+    (self.root/'proc/device-tree/serial-number').write_bytes(b'BOOT123\x00')
+    (self.root/'proc/cmdline').write_text('quiet androidboot.serialno=BOOT123')
+    self.assertEqual(self.runsh("require_usb '172.16.42.2 40000 172.16.42.1 22' && require_serial BOOT123").returncode,0)
+    for addr in ('192.168.0.2 40000 172.16.42.1 22','172.16.42.2 40000 172.16.42.1 2222','172.16.42.2 40000 192.168.0.1 22'):
+        self.assertNotEqual(self.runsh("require_usb '"+addr+"'").returncode,0)
+    (self.root/'proc/cmdline').write_text('androidboot.serialno=OTHER')
+    self.assertNotEqual(self.runsh('require_serial BOOT123').returncode,0)
+ def test_key_removal_preserves_other_keys_and_is_repeatable(self):
+    # Stub fingerprints, but execute the shipped filter against actual files.
+    self.stub('ssh-keygen',"case $(cat \"$2\") in *KNOWNKEY*) echo '256 SHA256:eVy/VhaTIcVRXWqCYFOSsXfBOBC+RW+WNafJfw/OZng (ED25519)';; *USERKEY*) echo '256 SHA256:other (ED25519)';; *) exit 1;; esac")
+    original='ssh-ed25519 USERKEY owner\nrestrict ssh-ed25519 KNOWNKEY changed-comment\n'
+    paths=[self.root/p for p in ('etc/skel/.ssh/authorized_keys','root/.ssh/authorized_keys','home/user/.ssh/authorized_keys')]
+    for p in paths:p.write_text(original);p.chmod(0o600)
+    r=self.runsh('filter_keys && keys_clean && filter_keys && keys_clean');self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+    for p in paths:self.assertEqual(p.read_text(),'ssh-ed25519 USERKEY owner\n');self.assertEqual(p.stat().st_mode&0o777,0o600)
+    paths[0].write_text('ssh-ed25519 BADKEY invalid\n')
+    self.assertNotEqual(self.runsh('filter_keys').returncode,0)
+    self.assertEqual(paths[0].read_text(),'ssh-ed25519 BADKEY invalid\n')
+ def test_firewall_and_listener_policy(self):
+    r=self.runsh('render_rules; render_drop; render_guard');self.assertEqual(r.returncode,0,r.stderr)
+    for line in ('tcp dport 2222 drop','meta nfproto ipv6 tcp dport 22 drop','tcp dport 22 iifname != "usb0" drop','ip daddr != 172.16.42.1 tcp dport 22 drop','ListenAddress 172.16.42.1','PermitRootLogin no','DisableForwarding yes','before sshd bananarchy-sshd-debug'):
+        self.assertIn(line,r.stdout)
+    self.stub('ss','echo "$LISTENERS"')
+    good='LISTEN 0 128 172.16.42.1:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))'
+    self.env['LISTENERS']=good;self.assertEqual(self.runsh('check_listeners').returncode,0)
+    for extra in ('LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1))','LISTEN 0 128 [::]:22 [::]:* users:(("sshd",pid=1))','LISTEN 0 128 172.16.42.1:2222 0.0.0.0:* users:(("sshd",pid=1))'):
+        self.env['LISTENERS']=good+'\n'+extra;self.assertNotEqual(self.runsh('check_listeners').returncode,0)
+ def test_backup_and_restore_original_files(self):
+    original=self.root/'etc/conf.d/sshd'; original.write_text('original\n');original.chmod(0o640)
+    key=self.root/'home/user/.ssh/authorized_keys';key.write_text('original key\n');key.chmod(0o600)
+    r=self.runsh('backup_files && printf new > "$R$CONF" && printf new > "$R/home/user/.ssh/authorized_keys" && render_drop | write_file "$DROP" 644 && restore_files');self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+    self.assertEqual(original.read_text(),'original\n');self.assertEqual(original.stat().st_mode&0o777,0o640);self.assertEqual(key.read_text(),'original key\n')
+    self.assertFalse((self.root/'etc/ssh/sshd_config.d/00-bananarchy-usb-only.conf').exists())
+ def test_commit_requires_changed_password_record(self):
+    shadow=self.root/'etc/shadow';shadow.write_text('user:old-fixture-hash:0:0:99999:7:::\n')
+    (self.back/'state').write_text('pending\n')
+    self.stub('passwd','exit 0')
+    r=self.runsh('verify_policy(){ return 0; }; commit_policy');self.assertNotEqual(r.returncode,0,r.stdout+r.stderr)
+    self.assertEqual((self.back/'state').read_text(),'pending\n')
+    self.stub('passwd', 'echo "user:new-fixture-hash:0:0:99999:7:::" > "$FIXROOT/etc/shadow"')
+    r=self.runsh('verify_policy(){ return 0; }; commit_policy');self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+    self.assertEqual((self.back/'state').read_text(),'committed\n');self.assertNotIn('fixture-hash',r.stdout+r.stderr)
+    self.assertNotEqual(self.runsh('verify_policy(){ return 0; }; commit_policy').returncode,0)
+ def test_pending_rollback_restores_config_and_stops_after_commit(self):
+    old=self.root/'etc/conf.d/sshd';old.write_text('original\n')
+    self.stub('rc-service','[ "$2" = start ]')
+    self.stub('nft','exit 1')
+    r=self.runsh('backup_files && printf new > "$R$CONF" && set_state pending && rollback')
+    self.assertEqual(r.returncode,0,r.stdout+r.stderr);self.assertEqual(old.read_text(),'original\n');self.assertEqual((self.back/'state').read_text(),'rolledback\n')
+    r=self.runsh('printf committed > "$R$CONF" && set_state committed && rollback')
+    self.assertEqual(r.returncode,0,r.stdout+r.stderr);self.assertEqual(old.read_text(),'committed')
+ def test_unsafe_existing_symlink_rejected(self):
+    link=self.root/'etc/conf.d/sshd';link.symlink_to(self.p/'outside')
+    self.assertNotEqual(self.runsh('backup_files').returncode,0)
+    self.assertFalse((self.p/'outside').exists())
 
 class RealFilesystemTests(unittest.TestCase):
  @unittest.skipUnless(all(shutil.which(x) for x in ('mkfs.ext4','e2fsck','resize2fs','guestfish')), 'real e2fsprogs/libguestfs unavailable')

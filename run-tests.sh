@@ -15,11 +15,12 @@ mkdir -p -- "$STATE"
 LOG=$(mktemp "$STATE/tests-$(date +%Y%m%d-%H%M%S)-XXXXXX.log")
 printf 'Test log: %s\n' "$LOG"
 run(){
-  printf 'Bananarchy toolkit v1.2.2 local tests\n'
+  printf 'Bananarchy toolkit v1.3 local tests\n'
   python3 --version || return 1
-  printf '+ bash -n (both shell scripts)\n'
+  printf '+ Shell syntax checks (host Bash and phone POSIX shell)\n'
   bash -n bananarchy-toolkit.sh || return 1
   bash -n run-tests.sh || return 1
+  sh -n security-hardening.sh || return 1
   printf '+ Compile Python source (no bytecode written)\n'
   python3 - <<'PY' || return 1
 from pathlib import Path
