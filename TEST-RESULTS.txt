@@ -1,11 +1,28 @@
-Bananarchy ROM Toolkit v1.1 — verification record
-Bash syntax: PASS. Python compilation: PASS (Python 3.13.5).
-Final suite: 25 passed, 0 failed, 1 skipped (26 total). Device transports and destructive operations mocked; selected exact remote POSIX snippets executed against local fixtures.
-Real filesystem integration skipped: e2fsprogs/libguestfs unavailable. Real forced shrink, physical Fastboot/ADB/SSH, cross-transport serial mapping and actual modem behavior not verified. Python 3.10 compatibility change not executed under Python 3.10.
-Earlier runs found missing mock PATH and a PTY child-reap race; corrected test harness and reran full suite below.
+Bananarchy ROM Toolkit v1.2.1 — verification record
+Actual final run: ./run-tests.sh as an ordinary user, Python 3.13.5; exit status 0.
+34 passed, 0 failed, 1 skipped (35 total). The two added tests exercise the 12 GB guard immediately below and exactly at the threshold; insufficient space prevents staging and all device writes.
+Synthetic disk capacity is confined to private per-test mock PATH directories. Physical low-space filesystem behavior was not tested. The production shell script and both production Python helpers were byte-for-byte compared against their v1.2 base and remain unchanged.
+An initial run was stopped by the execution tool time limit, not by an observed assertion failure. The final full rerun completed successfully.
+Real filesystem integration skipped: mkfs.ext4, e2fsck, resize2fs and guestfish unavailable in this environment. Real resize, forced resize, physical device flashing, real transports, modem operation and cross-transport serial binding remain unverified. Python 3.10 and the user’s Python 3.14.4 runtime were not tested in this run. No production-readiness claim.
 
+Test log: /tmp/bananarchy-v121-state/bananarchy-toolkit/test-logs/tests-20261210-140750-ttsPvF.log
+Bananarchy toolkit v1.2.1 local tests
+Python 3.13.5
++ bash -n (both shell scripts)
++ Compile Python source (no bytecode written)
+rom_inspect.py: syntax OK
+post_review.py: syntax OK
+tests.py: syntax OK
+Synthetic tests use isolated disk-capacity fixtures; the real 12 GB ROM staging guard is unchanged.
+Real filesystem dependencies:
+  MISSING: mkfs.ext4
+  MISSING: e2fsck
+  MISSING: resize2fs
+  MISSING: guestfish
+Real filesystem integration will be skipped; Ubuntu/Debian packages: e2fsprogs libguestfs-tools.
++ python3 -u tests.py
 test_real_resize_and_partition_bytes (__main__.RealFilesystemTests.test_real_resize_and_partition_bytes) ... skipped 'real e2fsprogs/libguestfs unavailable'
-test_archive_rejects_traversal (__main__.ToolkitTests.test_archive_rejects_traversal) ... Input SHA-256: 3b4c91a7d6f79765e95c83d2cec8a5284e5d35187968e9bbb683cc22173b7793
+test_archive_rejects_traversal (__main__.ToolkitTests.test_archive_rejects_traversal) ... Input SHA-256: 35feb0268386ef418416456eaefc1e7d764b0acd23d962550cf2857c0a31ed95
 AUTHENTICITY UNVERIFIED: no independently trusted SHA-256 supplied
 ok
 test_cancel_clean (__main__.ToolkitTests.test_cancel_clean) ... ok
@@ -14,38 +31,49 @@ test_clean_allowlist (__main__.ToolkitTests.test_clean_allowlist) ... ok
 test_detect (__main__.ToolkitTests.test_detect) ... ok
 test_flash_failure_stops (__main__.ToolkitTests.test_flash_failure_stops) ... ok
 test_install_post_attempt (__main__.ToolkitTests.test_install_post_attempt) ... ok
+test_insufficient_storage_blocks_check_and_install (__main__.ToolkitTests.test_insufficient_storage_blocks_check_and_install) ... ok
 test_layout_and_checksum (__main__.ToolkitTests.test_layout_and_checksum) ... MBR: boot start=2048 sectors=8192; root start=10240 sectors=16384; image=13631488 bytes
 Input SHA-256: fdea7edd4746c50bf1891ff21e508b1e289a23258964088c2598a620c4d1e4ed
 ok
 test_mock_resize_and_content_check (__main__.ToolkitTests.test_mock_resize_and_content_check) ... ok
 test_noncompact_partition_tamper (__main__.ToolkitTests.test_noncompact_partition_tamper) ... MBR: boot start=2048 sectors=8192; root start=10240 sectors=16384; image=13631488 bytes
 EXT label='pmOS_boot', blocks=1024, block size=4096
-+ ('e2fsck', '-f', '-n', '/tmp/tmpm_dmmhgm/parts/boot.fs')
++ ('e2fsck', '-f', '-n', '/tmp/tmpnndt4faf/parts/boot.fs')
 EXT label='pmOS_root', blocks=2048, block size=4096
-+ ('e2fsck', '-f', '-n', '/tmp/tmpm_dmmhgm/parts/root.fs')
++ ('e2fsck', '-f', '-n', '/tmp/tmpnndt4faf/parts/root.fs')
 MBR: boot start=2048 sectors=8192; root start=10240 sectors=16384; image=13631488 bytes
 ok
+test_post_adb_uses_boot_identity_not_transport_serial (__main__.ToolkitTests.test_post_adb_uses_boot_identity_not_transport_serial) ... ok
+test_post_conflicting_serial_sources (__main__.ToolkitTests.test_post_conflicting_serial_sources) ... ok
 test_post_hash_mismatch (__main__.ToolkitTests.test_post_hash_mismatch) ... ok
 test_post_hash_unreadable (__main__.ToolkitTests.test_post_hash_unreadable) ... ok
 test_post_kernel_failure (__main__.ToolkitTests.test_post_kernel_failure) ... ok
+test_post_legacy_record_continues_unbound (__main__.ToolkitTests.test_post_legacy_record_continues_unbound) ... ok
+test_post_missing_bootloader_serial (__main__.ToolkitTests.test_post_missing_bootloader_serial) ... ok
+test_post_missing_live_serial (__main__.ToolkitTests.test_post_missing_live_serial) ... ok
 test_post_modem_failed (__main__.ToolkitTests.test_post_modem_failed) ... ok
 test_post_modem_idle (__main__.ToolkitTests.test_post_modem_idle) ... ok
 test_post_requires_completed_flash (__main__.ToolkitTests.test_post_requires_completed_flash) ... ok
 test_post_sudo_unavailable (__main__.ToolkitTests.test_post_sudo_unavailable) ... ok
+test_post_unbound_health_failure_not_attributed (__main__.ToolkitTests.test_post_unbound_health_failure_not_attributed) ... ok
 test_post_wrong_serial (__main__.ToolkitTests.test_post_wrong_serial) ... ok
+test_privileged_wrapper_actual_shell (__main__.ToolkitTests.test_privileged_wrapper_actual_shell) ... ok
 test_remote_backing_actual_shell (__main__.ToolkitTests.test_remote_backing_actual_shell) ... ok
 test_remote_health_actual_shell (__main__.ToolkitTests.test_remote_health_actual_shell) ... ok
 test_remote_modem_actual_shell (__main__.ToolkitTests.test_remote_modem_actual_shell) ... ok
 test_resize_changed_tree_rejected (__main__.ToolkitTests.test_resize_changed_tree_rejected) ... ok
-test_startup_inventory (__main__.ToolkitTests.test_startup_inventory) ... ok
-test_suspicious_file (__main__.ToolkitTests.test_suspicious_file) ... Live inventory: 2 paths; 0 new; 0 missing. Generated host keys may be normal.
+test_startup_inventory (__main__.ToolkitTests.test_startup_inventory) ... Live inventory: 2 paths; 0 new; 0 missing. Generated host keys may be normal.
 REVIEW new startup/config path: '/etc/init.d/new'
 Live inventory: 3 paths; 1 new; 0 missing. Generated host keys may be normal.
-root: 2 entries; 54 file bytes; 2 text candidates; 1 manifest files
+ok
+test_storage_threshold_inclusive (__main__.ToolkitTests.test_storage_threshold_inclusive) ... ok
+test_suspicious_file (__main__.ToolkitTests.test_suspicious_file) ... root: 2 entries; 54 file bytes; 2 text candidates; 1 manifest files
 ok
 test_wrong_device_rejected (__main__.ToolkitTests.test_wrong_device_rejected) ... ok
 
 ----------------------------------------------------------------------
-Ran 26 tests in 36.898s
+Ran 35 tests in 36.013s
 
 OK (skipped=1)
+Test log: /tmp/bananarchy-v121-state/bananarchy-toolkit/test-logs/tests-20261210-140750-ttsPvF.log
+Test suite completed. Review the unittest summary for skipped tests; hardware is not tested.

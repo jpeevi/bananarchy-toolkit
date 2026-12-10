@@ -25,20 +25,30 @@ MOCK=r'''#!/usr/bin/env python3
 import os,sys,pathlib,shutil,struct,subprocess
 n=pathlib.Path(sys.argv[0]).name; a=sys.argv[1:]; e=os.environ
 with open(e['MOCK_LOG'],'a') as f:f.write(n+' '+ ' '.join(a)+'\n')
+if n=='df':
+ # Only simulate the local staging-space query for this private test run.
+ if len(a)!=2 or a[0]!='-PB1':sys.exit(97)
+ run=pathlib.Path(a[1]).resolve(); state=pathlib.Path(e['XDG_STATE_HOME']).resolve()/'bananarchy-toolkit'
+ if run.parent!=state or not run.name.startswith('run-') or not run.is_dir():sys.exit(97)
+ available=int(e['MOCK_DF_AVAILABLE']); total=max(32000000000,available)
+ print('Filesystem 1-blocks Used Available Capacity Mounted on')
+ print(f'mock {total} {total-available} {available} 0% /fixture')
+ sys.exit(0)
 if n=='fastboot':
  if a[0]=='devices':
   print('TESTSERIAL fastboot'); sys.exit(0)
  if a[:2]!=['-s','TESTSERIAL']:sys.exit(97)
  a=a[2:]
  if a[0]=='getvar':
-  k=a[1]; d={'product':'MSM8909','lk2nd:model':'Nokia 8110 4G','lk2nd:device':'nokia-argon','lk2nd:version':'test','version-bootloader':'lk2nd','partition-size:userdata':'0x57de9600','partition-size:system':'0x32000000'}
+  k=a[1]; d={'product':'MSM8909','lk2nd:model':'Nokia 8110 4G','lk2nd:device':'nokia-argon','lk2nd:version':'test','version-bootloader':'lk2nd','serialno':e.get('MOCK_BOOT_SERIAL','BOOT123'),'partition-size:userdata':'0x57de9600','partition-size:system':'0x32000000'}
   if e.get('MOCK_WRONG'):d.update({'lk2nd:model':'Nokia 2720 Flip','lk2nd:device':'nokia-beatles'})
   print(k+': '+d.get(k,''),file=sys.stderr); sys.exit(0)
  if a[0]=='flash' and e.get('MOCK_FLASH_FAIL'):print('FAILED',file=sys.stderr);sys.exit(1)
  print('OKAY');sys.exit(0)
 if n=='adb':
- if a[0]=='devices':print('List of devices attached\nTESTSERIAL device usb:1-1');sys.exit(0)
- sys.exit(0)
+ if a[0]=='devices':print('List of devices attached\nADBTRANSPORT device usb:1-1');sys.exit(0)
+ if a[:4]==['-s','ADBTRANSPORT','shell','-T']:os.execv(str(pathlib.Path(sys.argv[0]).with_name('ssh')),['ssh',a[-1]])
+ sys.exit(97)
 if n=='e2fsck':
  sys.exit(0 if not e.get('MOCK_FSCK_FAIL') else 4)
 if n=='resize2fs':
@@ -52,7 +62,7 @@ if n=='clamscan':print('MOCK AV scan');sys.exit(0)
 if n=='ssh':
  c=a[-1]
  if subprocess.run(['sh','-n','-c',c]).returncode:sys.exit(96)
- if 'serial-number' in c:print(e.get('MOCK_LIVE_SERIAL','TESTSERIAL'));sys.exit(0)
+ if 'serial-number' in c:print(e.get('MOCK_LIVE_EVIDENCE','dt=BOOT123'));sys.exit(0)
  if 'compatible' in c:print('nokia,argon');sys.exit(0)
  if 'cat /etc/os-release' in c:print('ID="bananarchy"\nVERSION_ID="a1205"\narmv7l');sys.exit(0)
  if 'Backing:' in c:print('Backing: /dev/mmcblk0p39');sys.exit(0)
@@ -84,9 +94,9 @@ class ToolkitTests(unittest.TestCase):
     elf=bytearray(32);elf[:6]=b'\x7fELF\x01\x01';struct.pack_into('<H',elf,18,40)
     tar(self.p/'boot.tar',{'qcom-msm8905-nokia-argon.dtb':b'\xd0\x0d\xfe\xednokia,argon\0','extlinux/extlinux.conf':b'fdt /qcom-msm8905-nokia-argon.dtb','vmlinuz':b'kernel','initramfs':b'init'})
     tar(self.p/'root.tar',{'etc/os-release':b'ID="bananarchy"\nVERSION_ID="a1205"\n','usr/bin/busybox':bytes(elf),'etc/init.d/test':b'#!/bin/sh\ntrue\n'})
-    for n in ('fastboot','adb','e2fsck','resize2fs','guestfish','clamscan','ssh'):
+    for n in ('fastboot','adb','e2fsck','resize2fs','guestfish','clamscan','ssh','df'):
         p=self.bin/n;p.write_text(MOCK);p.chmod(0o755)
-    self.log=self.p/'commands';self.env=dict(os.environ,PATH=str(self.bin)+':'+os.environ['PATH'],XDG_STATE_HOME=str(self.p/'state'),MOCK_LOG=str(self.log),MOCK_ROOT=str(self.p/'root.tar'),MOCK_BOOT=str(self.p/'boot.tar'))
+    self.log=self.p/'commands';self.env=dict({k:v for k,v in os.environ.items() if not k.startswith('MOCK_')},MOCK_DF_AVAILABLE='24000000000',PATH=str(self.bin)+':'+os.environ['PATH'],XDG_STATE_HOME=str(self.p/'state'),MOCK_LOG=str(self.log),MOCK_ROOT=str(self.p/'root.tar'),MOCK_BOOT=str(self.p/'boot.tar'))
  def tearDown(self): self.t.cleanup()
  def invoke(self,*a,extra=None):
     return subprocess.run([str(BASE/'bananarchy-toolkit.sh'),*map(str,a)],env={**self.env,**(extra or {})},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=120)
@@ -149,6 +159,20 @@ class ToolkitTests(unittest.TestCase):
     r=self.invoke('check',self.rom,self.sha);self.assertEqual(r.returncode,0,r.stdout);self.assertIn('ROM release: a1205',r.stdout)
     r=self.invoke('check',self.rom,'0'*64);self.assertNotEqual(r.returncode,0);self.assertIn('SHA-256 mismatch',r.stdout)
     r=self.invoke('check',self.rom,self.sha,extra={'MOCK_FSCK_FAIL':'1'});self.assertNotEqual(r.returncode,0)
+ def test_insufficient_storage_blocks_check_and_install(self):
+    for action in ('check','install'):
+        with self.subTest(action=action):
+            r=self.invoke(action,self.rom,self.sha,extra={'MOCK_DF_AVAILABLE':'11999999999'})
+            self.assertEqual(r.returncode,1,r.stdout);self.assertIn('Need at least 12 GB free',r.stdout)
+    self.assertIn('df -PB1',self.commands())
+    for command in ('guestfish ','e2fsck ','resize2fs ',' flash ',' erase ',' reboot'):
+        self.assertNotIn(command,self.commands())
+    for run in (self.p/'state'/'bananarchy-toolkit').glob('run-*'):
+        self.assertFalse((run/'original.img').exists());self.assertFalse((run/'flash-path').exists())
+ def test_storage_threshold_inclusive(self):
+    r=self.invoke('check',self.rom,self.sha,extra={'MOCK_DF_AVAILABLE':'12000000000'})
+    self.assertEqual(r.returncode,0,r.stdout);self.assertIn('ROM release: a1205',r.stdout)
+    self.assertIn('df -PB1',self.commands())
  def test_wrong_device_rejected(self):
     r=self.invoke('clean',extra={'MOCK_WRONG':'1'});self.assertNotEqual(r.returncode,0,r.stdout);self.assertNotIn('erase userdata',self.commands())
  def test_detect(self):
@@ -175,8 +199,32 @@ class ToolkitTests(unittest.TestCase):
     rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_HASH_UNREADABLE':'1'});self.assertEqual(rc,1,out);self.assertIn('could not be read',out)
  def test_post_sudo_unavailable(self):
     rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_NO_SUDO':'1'});self.assertEqual(rc,2,out);self.assertNotIn('Manifest comparison passed',out)
+ def assert_unbound(self,extra):
+    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),extra)
+    self.assertEqual(rc,2,out);self.assertIn('flashed-device binding unproven',out)
+    self.assertIn('not attributed to flashed device',out);self.assertNotIn('VERDICT: FAILED',out)
+    for check in ('sha256sum -c','dmesg','mmcli'):
+        self.assertIn(check,self.commands())
+    return out
  def test_post_wrong_serial(self):
-    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_LIVE_SERIAL':'OTHER'});self.assertEqual(rc,1,out);self.assertIn('live serial differs',out);self.assertNotIn('sha256sum -c',self.commands())
+    self.assert_unbound({'MOCK_LIVE_EVIDENCE':'dt=OTHER'})
+ def test_post_missing_live_serial(self):
+    self.assert_unbound({'MOCK_LIVE_EVIDENCE':''})
+ def test_post_missing_bootloader_serial(self):
+    self.assert_unbound({'MOCK_BOOT_SERIAL':''})
+ def test_post_conflicting_serial_sources(self):
+    self.assert_unbound({'MOCK_LIVE_EVIDENCE':'dt=BOOT123\ncmdline=OTHER'})
+ def test_post_unbound_health_failure_not_attributed(self):
+    out=self.assert_unbound({'MOCK_LIVE_EVIDENCE':'dt=OTHER','MOCK_KERNEL_FAIL':'1','MOCK_HASH_FAIL':'1'})
+    self.assertIn('failure=1',out);self.assertIn('Kernel/filesystem failure reported',out)
+ def test_post_adb_uses_boot_identity_not_transport_serial(self):
+    replies=self.install_replies()[:3]+[('Transport [ssh/adb]','adb')]
+    rc,out=self.interactive(['install',self.rom,self.sha],replies,{'MOCK_HASH_FAIL':'1','MOCK_LIVE_EVIDENCE':'cmdline=BOOT123'})
+    self.assertEqual(rc,1,out);self.assertIn('Live boot serial evidence matches',out);self.assertIn('ADBTRANSPORT',out)
+ def test_post_legacy_record_continues_unbound(self):
+    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies());self.assertEqual(rc,2,out)
+    run=next((self.p/'state'/'bananarchy-toolkit').glob('run-*'));(run/'flashed-serialno').unlink()
+    rc,out=self.interactive(['post',run],self.install_replies()[3:]);self.assertEqual(rc,2,out);self.assertIn('flashed-device binding unproven',out);self.assertIn('Manifest comparison passed',out)
  def test_post_modem_failed(self):
     rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_MODEM_FAIL':'1'});self.assertEqual(rc,1,out);self.assertIn('FAIL: modem failed',out)
  def test_post_modem_idle(self):
@@ -209,6 +257,35 @@ class ToolkitTests(unittest.TestCase):
     d=self.bin/'dmesg';d.write_text('#!/bin/sh\nprintf "%s\\n" "$DMESG_FIXTURE"\n');d.chmod(0o755)
     for text,rc in [('normal boot',0),('modem crashed',2),('Oops: kernel failure',1)]:
         r=subprocess.run(['sh','-c',script],env={**self.env,'DMESG_FIXTURE':text},capture_output=True,text=True);self.assertEqual(r.returncode,rc,r.stdout+r.stderr)
+ def test_privileged_wrapper_actual_shell(self):
+    # Load the exact shipped functions without invoking main. The remote shim
+    # syntax-checks and executes the exact outer command under POSIX sh.
+    toolkit=BASE/'bananarchy-toolkit.sh'
+    driver=r"""
+source <(sed '$d' "$0")
+remote(){
+    [ "$#" = 1 ] || return 99
+    sh -n -c "$1" || return 98
+    sh -c "$1"
+}
+privileged "$(kernel_script)"
+"""
+    for name,body in {
+        'id':'printf "%s\\n" "$FIXTURE_UID"',
+        'sudo':'[ "$1" = -n ] || exit 97; shift; [ "$1" = sh ] || exit 96; exec "$@"',
+        'dmesg':'printf "%s\\n" "$DMESG_FIXTURE"',
+    }.items():
+        p=self.bin/name;p.write_text('#!/bin/sh\n'+body+'\n');p.chmod(0o755)
+    for uid in ('0','1000'):
+        for text,rc,marker in [('normal boot',0,'BANANARCHY_KERNEL_STATUS=0'),('Oops: kernel failure',1,'BANANARCHY_KERNEL_STATUS=1'),('modem fatal crash',2,'REVIEW: kernel error patterns found')]:
+            with self.subTest(uid=uid,text=text):
+                r=subprocess.run(['bash','-c',driver,str(toolkit)],env={**self.env,'FIXTURE_UID':uid,'DMESG_FIXTURE':text},capture_output=True,text=True,timeout=10)
+                self.assertEqual(r.returncode,rc,r.stdout+r.stderr);self.assertIn(marker,r.stdout)
+    # Arbitrary quote-bearing fixed payload must survive byte-for-byte semantics.
+    driver=driver.replace('privileged "$(kernel_script)"', 'privileged "$1"')
+    payload="printf '%s\\n' \"it's a literal apostrophe\""
+    r=subprocess.run(['bash','-c',driver,str(toolkit),payload],env={**self.env,'FIXTURE_UID':'1000'},capture_output=True,text=True,timeout=10)
+    self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout,"it's a literal apostrophe\n")
  def test_remote_modem_actual_shell(self):
     script=(BASE/'bananarchy-toolkit.sh').read_text().split("modem_script(){ cat <<'SH'\n",1)[1].split('\nSH\n',1)[0]
     proc=self.p/'remoteproc'; modem=proc/'remoteproc0';modem.mkdir(parents=True);(modem/'name').write_text('modem\n');(modem/'state').write_text('running\n')
