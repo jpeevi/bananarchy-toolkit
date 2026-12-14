@@ -134,14 +134,42 @@ def verify_partitions(img,work):
     log('Image partition bytes match inspected copies.')
 
 def archive_tree(path):
-    result={}
+    result={}; files=set(); links={}
     with tarfile.open(path,'r:*') as t:
         for m in t:
             name=str(pathlib.PurePosixPath(m.name))
             require(name not in result,'Duplicate tar member')
-            h=stream_digest(t.extractfile(m)) if m.isfile() else ''
+            h=''
+            if m.isfile():
+                with t.extractfile(m) as f: h=stream_digest(f)
+                files.add(name)
+            elif m.islnk():
+                links[name]=str(pathlib.PurePosixPath(m.linkname))
             result[name]=(m.type,m.mode,m.uid,m.gid,m.linkname,m.devmajor,m.devminor,h)
             require(len(result)<=500000,'Archive tree member limit exceeded')
+    # TAR stores the first encountered hardlink as the data-bearing member.
+    # Resolve every hardlink to its regular file without depending on order,
+    # then identify each inode group by its lexicographically first pathname.
+    # Reject malformed graphs rather than treating them as equivalent trees.
+    anchors={name:name for name in files}
+    for name in links:
+        chain=[]; seen=set(); current=name
+        while current not in anchors:
+            require(current not in seen,'Cyclic tar hardlink: '+name)
+            require(current in links,'Missing or non-regular tar hardlink target: '+name)
+            seen.add(current); chain.append(current); current=links[current]
+        anchor=anchors[current]
+        for member in chain: anchors[member]=anchor
+    groups={}
+    for name,anchor in anchors.items():
+        groups[anchor]=min(name,groups.get(anchor,name))
+    # Snapshot the original file records before normalizing them. Preserve
+    # each member's basic metadata and the data-bearing member's type/hash.
+    payloads={name:(result[name][0],result[name][7]) for name in files}
+    for name,anchor in anchors.items():
+        kind,mode,uid,gid,link,major,minor,h=result[name]
+        kind,h=payloads[anchor]
+        result[name]=(kind,mode,uid,gid,groups[anchor],major,minor,h)
     return result
 
 # Heuristic scan only: report patterns, never print secrets or execute files.
@@ -234,7 +262,11 @@ def inspect(work):
     # Optional ClamAV; scanner limits and signatures are reported by ClamAV itself.
     if shutil.which('clamscan'):
         for name in ('boot','root'):
-            r=subprocess.run(['clamscan','--scan-archive=yes','--alert-exceeds-max=yes','--max-scansize=4095M','--max-filesize=4095M',str(work/(name+'.tar'))]);
+            archive=work/(name+'.tar')
+            log(f'ClamAV scanning {name} archive (up to 600 seconds; 50000 files)')
+            r=subprocess.run(['clamscan','--scan-archive=yes','--alert-exceeds-max=yes',
+                              '--max-scantime=600000','--max-files=50000',
+                              '--max-scansize=4095M','--max-filesize=2147483647',str(archive)])
             require(r.returncode==0,'ClamAV reported detection, limit or scan error; refusing installation')
     else: log('ClamAV not installed: signature scan NOT performed')
     for name in ('boot','root'): (work/(name+'.tar')).unlink()

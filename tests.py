@@ -79,7 +79,8 @@ if n=='resize2fs':
  print('MOCK resized',blocks);sys.exit(0)
 if n=='guestfish':
  p=pathlib.Path(a[a.index('-a')+1]); shutil.copyfile(e['MOCK_BOOT'] if p.name=='boot.fs' else (e['MOCK_BAD_TREE'] if e.get('MOCK_BAD_TREE') and a[-1].endswith('after-resize.tar') else e['MOCK_ROOT']),a[-1]);sys.exit(0)
-if n=='clamscan':print('MOCK AV scan');sys.exit(0)
+if n=='clamscan':
+ print('MOCK AV scan');sys.exit(int(e.get('MOCK_AV_EXIT','0')) if pathlib.Path(a[-1]).name==e.get('MOCK_AV_ARCHIVE') else 0)
 if n=='ssh':
  c=a[-1]
  if subprocess.run(['sh','-n','-c',c]).returncode:sys.exit(96)
@@ -198,6 +199,30 @@ class ToolkitTests(unittest.TestCase):
     r=self.invoke('check',self.rom,self.sha);self.assertEqual(r.returncode,0,r.stdout);self.assertIn('ROM release: a1205',r.stdout)
     r=self.invoke('check',self.rom,'0'*64);self.assertNotEqual(r.returncode,0);self.assertIn('SHA-256 mismatch',r.stdout)
     r=self.invoke('check',self.rom,self.sha,extra={'MOCK_FSCK_FAIL':'1'});self.assertNotEqual(r.returncode,0)
+ def test_clamav_archive_limits(self):
+    work=self.p/'av-work';work.mkdir()
+    r=subprocess.run([sys.executable,str(BASE/'rom_inspect.py'),'prepare',str(self.rom),str(work),'0',self.sha],env=self.env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=30)
+    self.assertEqual(r.returncode,0,r.stdout)
+    scans=[line.split() for line in self.commands().splitlines() if line.startswith('clamscan ')]
+    expected=['clamscan','--scan-archive=yes','--alert-exceeds-max=yes','--max-scantime=600000','--max-files=50000','--max-scansize=4095M','--max-filesize=2147483647']
+    self.assertEqual(scans,[expected+[str(work/(name+'.tar'))] for name in ('boot','root')])
+    self.assertTrue((work/'flash-path').is_file());self.assertTrue((work/'flash.sha256').is_file())
+ def test_clamav_detection_or_limit_blocks_preparation(self):
+    self.assert_clamav_failure(1)
+ def test_clamav_scanner_error_blocks_preparation(self):
+    self.assert_clamav_failure(2)
+ def assert_clamav_failure(self,code):
+    for archive in ('boot.tar','root.tar'):
+        with self.subTest(archive=archive,exit_code=code):
+            work=self.p/('av-fail-'+archive);work.mkdir()
+            self.log.unlink(missing_ok=True)
+            r=subprocess.run([sys.executable,str(BASE/'rom_inspect.py'),'prepare',str(self.rom),str(work),'0',self.sha],env={**self.env,'MOCK_AV_EXIT':str(code),'MOCK_AV_ARCHIVE':archive},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=30)
+            self.assertEqual(r.returncode,1,r.stdout)
+            self.assertIn('ClamAV reported detection, limit or scan error; refusing installation',r.stdout)
+            self.assertFalse((work/'flash-path').exists());self.assertFalse((work/'flash.sha256').exists())
+            scans=[line for line in self.commands().splitlines() if line.startswith('clamscan ')]
+            self.assertEqual(len(scans),1 if archive=='boot.tar' else 2)
+            self.assertTrue(scans[-1].endswith('/'+archive))
  def test_insufficient_storage_blocks_check_and_install(self):
     for action in ('check','install'):
         with self.subTest(action=action):
@@ -474,14 +499,97 @@ class SecurityPolicyTests(unittest.TestCase):
     old=self.root/'etc/conf.d/sshd';old.write_text('original\n')
     self.stub('rc-service','[ "$2" = start ]')
     self.stub('nft','exit 1')
-    r=self.runsh('backup_files && printf new > "$R$CONF" && set_state pending && rollback')
+    # Simulate daemon lifecycle; no actual process is signaled.
+    lifecycle='main_listener(){ echo "4242 /usr/sbin/sshd.pam"; }; reload_main(){ return 0; }; select_binary(){ return 0; }; validate_main(){ return 0; }; '
+    r=self.runsh(lifecycle+'backup_files && printf new > "$R$CONF" && set_state pending && rollback')
     self.assertEqual(r.returncode,0,r.stdout+r.stderr);self.assertEqual(old.read_text(),'original\n');self.assertEqual((self.back/'state').read_text(),'rolledback\n')
     r=self.runsh('printf committed > "$R$CONF" && set_state committed && rollback')
     self.assertEqual(r.returncode,0,r.stdout+r.stderr);self.assertEqual(old.read_text(),'committed')
+ def test_active_pam_daemon_selection_and_ambiguity(self):
+    self.stub('ss','printf "%s\\n" "$LISTENERS"')
+    (self.root/'usr/sbin').mkdir(parents=True)
+    for name in ('sshd','sshd.pam'):
+        f=self.root/'usr/sbin'/name;f.write_text('#!/bin/sh\nexit 0\n');f.chmod(0o755)
+    proc=self.root/'proc/4242';proc.mkdir();(proc/'exe').symlink_to('/usr/sbin/sshd.pam')
+    (self.root/'etc/ssh/sshd_config').write_text('UsePAM yes\n')
+    good='LISTEN 0 128 172.16.42.1:22 0.0.0.0:* users:(("sshd.pam",pid=4242,fd=3))'
+    self.env['LISTENERS']=good
+    r=self.runsh('select_binary && [ "$SSHD_BIN" = /usr/sbin/sshd.pam ] && validate_main');self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+    self.assertEqual(self.runsh('check_listeners').returncode,0)
+    self.env['LISTENERS']=good+'\n'+good.replace('pid=4242','pid=4343')
+    self.assertNotEqual(self.runsh('select_binary').returncode,0)
+    self.env['LISTENERS']=good;(proc/'exe').unlink();(proc/'exe').symlink_to('/usr/sbin/sshd')
+    self.assertNotEqual(self.runsh('select_binary').returncode,0)
+ def test_debug_listener_requires_owned_socket_and_config(self):
+    self.stub('ss','printf "%s\\n" "$LISTENERS"')
+    proc=self.root/'proc/4243';proc.mkdir();(proc/'exe').symlink_to('/usr/sbin/sshd.pam')
+    (proc/'cmdline').write_bytes(b'/usr/sbin/sshd.pam\x00-f\x00/etc/ssh/sshd_config_debug\x00')
+    good='LISTEN 0 128 172.16.42.1:2222 0.0.0.0:* users:(("sshd.pam",pid=4243,fd=3))'
+    self.env['LISTENERS']=good
+    r=self.runsh('debug_listener');self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout.strip(),'4243')
+    for listing in (good.replace('172.16.42.1','0.0.0.0'),good+'\n'+good.replace(':2222',':22'),good.replace('pid=4243','pid=1')):
+        self.env['LISTENERS']=listing;self.assertNotEqual(self.runsh('debug_listener').returncode,0)
+    self.env['LISTENERS']=good;(proc/'cmdline').write_bytes(b'/usr/sbin/sshd.pam\x00-f\x00/etc/ssh/sshd_config\x00')
+    self.assertNotEqual(self.runsh('debug_listener').returncode,0)
+ def test_copy_preserved_existing_destination(self):
+    src=self.root/'etc/conf.d/sshd';dst=self.root/'etc/conf.d/copy'
+    src.write_text('original\n');src.chmod(0o640);dst.write_text('old\n');dst.chmod(0o600)
+    r=self.runsh('copy_preserved "$R/etc/conf.d/sshd" "$R/etc/conf.d/copy"');self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+    self.assertEqual(dst.read_bytes(),src.read_bytes());self.assertEqual(dst.stat().st_mode&0o777,0o640)
+    self.assertEqual((dst.stat().st_uid,dst.stat().st_gid),(src.stat().st_uid,src.stat().st_gid))
  def test_unsafe_existing_symlink_rejected(self):
     link=self.root/'etc/conf.d/sshd';link.symlink_to(self.p/'outside')
     self.assertNotEqual(self.runsh('backup_files').returncode,0)
     self.assertFalse((self.p/'outside').exists())
+
+class ArchiveTreeTests(unittest.TestCase):
+ def setUp(self):
+    self.t=tempfile.TemporaryDirectory(); self.addCleanup(self.t.cleanup); self.p=pathlib.Path(self.t.name)
+ def archive(self,name,entries):
+    path=self.p/name
+    with tarfile.open(path,'w') as t:
+        for member,kind,value,mode,uid,gid in entries:
+            info=tarfile.TarInfo(member); info.mode=mode; info.uid=uid; info.gid=gid
+            if kind==tarfile.REGTYPE:
+                info.size=len(value); t.addfile(info,io.BytesIO(value))
+            else:
+                info.type=kind; info.linkname=value; t.addfile(info)
+    return path
+ def pair(self,reverse=False,data=b'gawk binary',mode=0o755,uid=0,gid=0):
+    a,b='./usr/bin/gawk','./usr/bin/gawk-5.3.2'
+    if reverse: a,b=b,a
+    return [(a,tarfile.REGTYPE,data,mode,uid,gid),(b,tarfile.LNKTYPE,a,mode,uid,gid)]
+ def test_reversed_hardlink_anchor(self):
+    a=self.archive('a.tar',self.pair()); b=self.archive('b.tar',self.pair(True))
+    self.assertEqual(ri.archive_tree(a),ri.archive_tree(b))
+ def test_hardlink_content_and_metadata_changes(self):
+    expected=ri.archive_tree(self.archive('a.tar',self.pair()))
+    for change in ({'data':b'changed'}, {'mode':0o777}, {'uid':1000}, {'gid':1000}):
+        with self.subTest(change=change):
+            self.assertNotEqual(expected,ri.archive_tree(self.archive('b.tar',self.pair(True,**change))))
+    changed=self.pair(True); n,k,v,m,u,g=changed[1]; changed[1]=(n,k,v,0o777,u,g)
+    self.assertNotEqual(expected,ri.archive_tree(self.archive('b.tar',changed)))
+ def test_hardlink_relationship_changes(self):
+    a,b=self.pair(); third=('./usr/bin/other',tarfile.REGTYPE,a[2],a[3],a[4],a[5])
+    expected=ri.archive_tree(self.archive('a.tar',[a,b,third]))
+    independent=(b[0],tarfile.REGTYPE,a[2],b[3],b[4],b[5])
+    reassigned=(b[0],tarfile.LNKTYPE,third[0],b[3],b[4],b[5])
+    for entries in ([a,independent,third],[a,reassigned,third],[a,third]):
+        self.assertNotEqual(expected,ri.archive_tree(self.archive('b.tar',entries)))
+ def test_hardlink_chains_and_order(self):
+    a,b=self.pair(); c=('./usr/bin/third',tarfile.LNKTYPE,b[0],b[3],b[4],b[5])
+    direct=(c[0],c[1],a[0],c[3],c[4],c[5])
+    self.assertEqual(ri.archive_tree(self.archive('a.tar',[a,b,direct])),ri.archive_tree(self.archive('b.tar',[c,b,a])))
+ def test_malformed_hardlinks_rejected(self):
+    a,b=self.pair(); cycle=(a[0],tarfile.LNKTYPE,b[0],a[3],a[4],a[5])
+    for entries in ([b],[cycle,b],[(a[0],tarfile.SYMTYPE,'elsewhere',a[3],a[4],a[5]),b],[(a[0],tarfile.DIRTYPE,'',a[3],a[4],a[5]),b]):
+        with self.subTest(entries=entries),self.assertRaisesRegex(ValueError,'tar hardlink'):
+            ri.archive_tree(self.archive('bad.tar',entries))
+ def test_symlink_targets_and_types_still_checked(self):
+    a,b=self.pair(); link=('sym',tarfile.SYMTYPE,'usr/bin/gawk',0o777,0,0)
+    expected=ri.archive_tree(self.archive('a.tar',[a,b,link]))
+    for entry in [('sym',tarfile.SYMTYPE,'elsewhere',0o777,0,0),('sym',tarfile.REGTYPE,b'usr/bin/gawk',0o777,0,0)]:
+        self.assertNotEqual(expected,ri.archive_tree(self.archive('b.tar',[a,b,entry])))
 
 class RealFilesystemTests(unittest.TestCase):
  @unittest.skipUnless(all(shutil.which(x) for x in ('mkfs.ext4','e2fsck','resize2fs','guestfish')), 'real e2fsprogs/libguestfs unavailable')

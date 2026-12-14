@@ -1,16 +1,28 @@
-Bananarchy ROM Toolkit v1.3 — local verification
-Environment: ordinary oai user, Python 3.13.5, Bash and POSIX sh.
-Final source: syntax validation of both Bash scripts and phone POSIX script passed; Python compilation passed.
+Bananarchy ROM Toolkit v1.3 — reconciliation verification
 
-Final regression evidence (all 51 distinct test methods accounted for):
-- ./run-tests.sh: 33 completed cases before execution timeout during test_post_legacy_record_continues_unbound. 32 passed, one explicitly skipped (real filesystem integration: mkfs.ext4, e2fsck, resize2fs and guestfish unavailable). No completed case failed.
-- Rerun from test_post_legacy_record_continues_unbound through test_post_requires_completed_flash: 6 passed (8.737s).
-- Remaining cases from test_post_sudo_unavailable through test_wrong_device_rejected: 12 passed (8.207s).
-- Aggregate: 50 passed, 0 observed assertion failures, 1 skipped. One interrupted invocation, not a clean single full-suite run.
-- Earlier targeted run: 10 hardening cases passed (8.982s); final full-suite prefix also passed the two additional phone policy cases.
+Source: bananarchy-toolkit-reconcile.zip, current repository plus backup.
+Restored the 38,737-byte newer phone-side security-hardening.sh exactly;
+kept current host integration, post_review.py, run-tests.sh and rom_inspect.py
+unchanged. Preserved hardlink and ClamAV fixes. Updated rollback fixtures,
+added three tests for PAM daemon selection, diagnostic listener ownership
+and mode/ownership preservation. 63 test methods in the reconciled suite.
 
-New host regression coverage: explicit confirmation, exact remote shell payload through a sudo fixture, three fresh-session actions, repeated post verification, no privileged mutation when declined/unbound/hash mismatch, apply failure not committed, narrowly recognized inventory additions.
-New phone function fixtures: USB/serial gates, known-key removal and preservation of other keys, failure when fingerprint cannot be computed, firewall/listener policy rendering and rejection of unexpected listeners, original file restoration, pending rollback versus committed state, password record change and no hash logging, rejection of unsafe symlink paths. These use isolated local fixtures and mocked service/firewall/key/password tools. They do not verify real nftables parsing, OpenRC service ordering, sshd configuration, password prompts, a detached watchdog on a phone, or actual access restrictions after reboot.
+Current verification:
+- Bash/POSIX syntax and Python compilation: passed.
+- SecurityPolicyTests: 10 passed; ArchiveTreeTests: 6 passed (0.436 s combined).
+- Three mocked ClamAV tests and verified-hardening inventory test: passed.
+- Existing resize-corruption test: invocation timed out before completion.
+- Interactive host consent/fresh-session test: root invocation rejected by
+  existing normal-user guard; retry as ordinary user exceeded execution limit.
+- Real filesystem test: explicitly skipped (required tools unavailable).
+- Full regression run, real ClamAV, physical device, reboot persistence,
+  actual SSH/nftables/OpenRC integration: not verified in this revision.
 
-User-supplied v1.2.2 hardware evidence: 39 tests passed on Ubuntu with Python 3.14.4 including real normal EXT4 shrink, and real cold ADB detection completed without hanging. This is prior-version evidence; not a v1.3 hardware test. ROM inspection and Fastboot target detection were reported successful; physical installation and post-install hardening have not been performed.
-Production readiness remains pending real-device verification. USB-only policy requires confirmed serial binding, verified internal userdata backing, expected USB network layout, required phone tools and explicit consent. A missing prerequisite refuses hardening. A ROM may remain exposed before the post-install patch or after rollback. Keep other networks disconnected until actual policy verification. No guarantee of ROM authenticity or malicious-code absence.
+Wi-Fi, timezone and modem mode functions are retained in the newer phone
+script, but are not exposed by the current host workflow. Their original
+host integration and tests were not supplied. No device changes performed.
+The completed toolkit flash record, matching boot serial, USB link,
+backing-device checks and explicit HARDEN-USB consent remain required.
+Manual flashing does not create the required record; no override was added.
+Keep other networks disconnected until actual security policy verification.
+Production readiness remains pending verification.
