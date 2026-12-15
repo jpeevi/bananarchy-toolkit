@@ -26,3 +26,39 @@ backing-device checks and explicit HARDEN-USB consent remain required.
 Manual flashing does not create the required record; no override was added.
 Keep other networks disconnected until actual security policy verification.
 Production readiness remains pending verification.
+
+Preparation/install separation — current revision
+Baseline: reconciled source supplied earlier, with user-reported 63/63
+passing on Ubuntu (101.746 s); that result applies to the prior revision.
+Current revision has 71 test methods, including eight new workflow tests.
+- Bash and POSIX syntax and Python compilation: passed.
+- Targeted suite: 24 passed (204.011 s), including all eight new workflow
+  tests, six hardlink tests and ten phone-side security fixture tests.
+- Additional noninteractive suite: 10 passed, one real filesystem test
+  skipped (123.140 s); includes existing ClamAV failure/limit handling,
+  storage guard and resize corruption checks.
+- Host subset: two passed (100.767 s), including image tamper rejection
+  and explicit hardening consent, fresh sessions and repeat post.
+- Across these three successful invocations: 30 distinct tests passed,
+  one explicitly skipped; no observed failures or errors. Not a full
+  71-test run. No real ClamAV or physical-device verification here.
+- No changes to security-hardening.sh, post_review.py or run-tests.sh.
+- Install requires a new-format completed prepare run directory. Older,
+  failed and check-only runs are not installable. An attempted write
+  consumes its preparation; repeat post remains available after success.
+- Explicitly skipped/unavailable antivirus is NOT SCANNED, not clean.
+  Existing known detections must be investigated, not dismissed.
+
+Host confirmation simplification — current revision
+Baseline: prepare/install separation, user-reported 71/71 tests passing
+on Ubuntu (127.444 s), before this confirmation change.
+- Host confirmation prompts now require y or Y; all other answers cancel
+  or skip the optional hardening stage. Warnings and verification gates
+  remain unchanged. Local phone recovery retains its existing token.
+- Bash/POSIX syntax and Python compilation passed.
+- Isolated actual confirmation functions with stubbed terminal input:
+  18 response/function cases passed, including empty and invalid input.
+- ArchiveTreeTests and SecurityPolicyTests: 16 passed (0.601 s).
+- Host interactive subset timed out during test_cancel_clean; no completed
+  result for that invocation. Full 73-test regression suite and physical
+  device verification remain pending. No phone changes performed.

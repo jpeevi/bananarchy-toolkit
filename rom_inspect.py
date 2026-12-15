@@ -239,7 +239,7 @@ def scan_archive(path,kind,manifest,meta,findings):
                 manifest.append(f'{h.hexdigest()}  {prefix}{name}\n'); hashes+=1
     log(f'{kind}: {count} entries; {total} file bytes; {scanned} text candidates; {hashes} manifest files')
 
-def inspect(work):
+def inspect(work, no_clamav=False):
     meta={}; findings=[]; manifest=[]
     for name in ('boot','root'):
         archive=work/(name+'.tar')
@@ -260,7 +260,11 @@ def inspect(work):
     for x in findings: log(x)
     log(f'Heuristic findings: {len(findings)}; review required; absence is not proof of safety')
     # Optional ClamAV; scanner limits and signatures are reported by ClamAV itself.
-    if shutil.which('clamscan'):
+    if no_clamav:
+        (work/'clamav.status').write_text('skipped\n')
+        log('ClamAV NOT SCANNED: explicitly skipped')
+    elif shutil.which('clamscan'):
+        (work/'clamav.status').write_text('failed\n')
         for name in ('boot','root'):
             archive=work/(name+'.tar')
             log(f'ClamAV scanning {name} archive (up to 600 seconds; 50000 files)')
@@ -268,25 +272,33 @@ def inspect(work):
                               '--max-scantime=600000','--max-files=50000',
                               '--max-scansize=4095M','--max-filesize=2147483647',str(archive)])
             require(r.returncode==0,'ClamAV reported detection, limit or scan error; refusing installation')
-    else: log('ClamAV not installed: signature scan NOT performed')
+        (work/'clamav.status').write_text('passed\n')
+    else:
+        (work/'clamav.status').write_text('unavailable\n')
+        log('ClamAV NOT SCANNED: scanner not installed')
     for name in ('boot','root'): (work/(name+'.tar')).unlink()
 
 def main():
     a=argparse.ArgumentParser(); sub=a.add_subparsers(dest='cmd',required=True)
     l=sub.add_parser('scan-live'); l.add_argument('archive',type=P)
-    q=sub.add_parser('prepare'); q.add_argument('source',type=P); q.add_argument('work',type=P); q.add_argument('capacity',type=int); q.add_argument('sha',nargs='?',default='')
+    q=sub.add_parser('prepare'); q.add_argument('source',type=P); q.add_argument('work',type=P); q.add_argument('capacity',type=int); q.add_argument('sha',nargs='?',default=''); q.add_argument('--no-clamav',action='store_true')
     v=a.parse_args()
     if v.cmd=='scan-live':
         findings=[]; scan_archive(v.archive,'root',[],{},findings)
         for item in findings: log(item)
         log(f'Live readable-file heuristic findings: {len(findings)} (review, not a malware verdict)')
         sys.exit(2 if findings else 0)
-    require(0<=v.capacity<=LIMIT,'Invalid capacity'); stage(v.source,v.work/'original.img',v.sha)
+    require(0<=v.capacity<=LIMIT,'Invalid capacity')
+    # A failed or interrupted preparation must not leave reusable success files.
+    for name in ('flash-path','flash.sha256','clamav.status'):
+        require(not (v.work/name).exists() and not (v.work/name).is_symlink(),'Preparation requires a fresh workspace')
+    (v.work/'clamav.status').write_text('not-run\n')
+    stage(v.source,v.work/'original.img',v.sha)
     staged=v.work/'original.img'
     require(shutil.disk_usage(v.work).free >= staged.stat().st_size*4+256*1024**2,'Insufficient space for split files, compact image and inspection archives')
     image=compact(staged,v.work,v.capacity)
     before=digest(image)
-    verify_partitions(image,v.work); inspect(v.work); verify_partitions(image,v.work)
+    verify_partitions(image,v.work); inspect(v.work,v.no_clamav); verify_partitions(image,v.work)
     require(digest(image)==before,'Flash candidate changed during inspection')
     (v.work/'flash-path').write_text(str(image.resolve())+'\n'); (v.work/'flash.sha256').write_text(before+'\n')
     log('Verified flash candidate SHA-256: '+digest(image)); log('Prepared image: '+str(image))

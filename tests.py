@@ -36,11 +36,11 @@ if n=='df':
  sys.exit(0)
 if n=='fastboot':
  if a[0]=='devices':
-  print('TESTSERIAL fastboot'); sys.exit(0)
- if a[:2]!=['-s','TESTSERIAL']:sys.exit(97)
+  print(e.get('MOCK_FASTBOOT_SERIAL','TESTSERIAL')+' fastboot'); sys.exit(0)
+ if a[:2]!=['-s',e.get('MOCK_FASTBOOT_SERIAL','TESTSERIAL')]:sys.exit(97)
  a=a[2:]
  if a[0]=='getvar':
-  k=a[1]; d={'product':'MSM8909','lk2nd:model':'Nokia 8110 4G','lk2nd:device':'nokia-argon','lk2nd:version':'test','version-bootloader':'lk2nd','serialno':e.get('MOCK_BOOT_SERIAL','BOOT123'),'partition-size:userdata':'0x57de9600','partition-size:system':'0x32000000'}
+  k=a[1]; d={'product':'MSM8909','lk2nd:model':'Nokia 8110 4G','lk2nd:device':'nokia-argon','lk2nd:version':'test','version-bootloader':'lk2nd','serialno':e.get('MOCK_BOOT_SERIAL','BOOT123'),'partition-size:userdata':e.get('MOCK_CAP','0x57de9600'),'partition-size:system':'0x32000000'}
   if e.get('MOCK_WRONG'):d.update({'lk2nd:model':'Nokia 2720 Flip','lk2nd:device':'nokia-beatles'})
   print(k+': '+d.get(k,''),file=sys.stderr); sys.exit(0)
  if a[0]=='flash' and e.get('MOCK_FLASH_FAIL'):print('FAILED',file=sys.stderr);sys.exit(1)
@@ -181,6 +181,60 @@ class ToolkitTests(unittest.TestCase):
         return status,data.decode(errors='replace')
     finally:os.close(fd)
  def commands(self): return self.log.read_text() if self.log.exists() else ''
+ def prepare_run(self,skip=False,extra=None,sha=None):
+    args=['prepare']+(['--no-clamav'] if skip else [])+[self.rom,self.sha if sha is None else sha]
+    r=self.invoke(*args,extra=extra)
+    run=pathlib.Path(next(line.split(': ',1)[1] for line in r.stdout.splitlines() if line.startswith('Run directory: ')))
+    return r,run
+ def install_args(self):
+    r,run=self.prepare_run();self.assertEqual(r.returncode,0,r.stdout)
+    return ['install',run]
+ def assert_no_writes(self):
+    self.assertFalse(any(' '+op+' ' in line or line.endswith(' '+op) for line in self.commands().splitlines() for op in ('erase','flash','reboot')))
+ def test_prepare_and_install_reuses_successful_scan(self):
+    r,run=self.prepare_run();self.assertEqual(r.returncode,0,r.stdout)
+    self.assertEqual((run/'clamav.status').read_text(),'passed\n')
+    self.assertTrue((run/'prepared.sha256').is_file())
+    self.assertEqual(self.commands().count('clamscan '),2)
+    self.log.unlink()
+    rc,out=self.interactive(['install',run],self.install_replies(),{'MOCK_AV_EXIT':'1','MOCK_AV_ARCHIVE':'root.tar','MOCK_DF_AVAILABLE':'0'})
+    self.assertEqual(rc,2,out);self.assertIn('ClamAV: passed during preparation',out)
+    for command in ('clamscan ','guestfish ','resize2fs ','e2fsck ','df -PB1'):
+        self.assertNotIn(command,self.commands())
+    self.assertIn('flash userdata',self.commands());self.assertTrue((run/'flashed-serial').exists())
+    self.log.unlink();r=self.invoke('install',run);self.assertEqual(r.returncode,1,r.stdout);self.assertIn('already attempted',r.stdout);self.assert_no_writes()
+ def test_prepare_no_clamav_and_unscanned_consent(self):
+    r,run=self.prepare_run(skip=True,extra={'MOCK_AV_EXIT':'1','MOCK_AV_ARCHIVE':'root.tar'})
+    self.assertEqual(r.returncode,0,r.stdout);self.assertEqual((run/'clamav.status').read_text(),'skipped\n')
+    self.assertNotIn('clamscan ',self.commands());self.assertIn('guestfish ',self.commands());self.assertIn('e2fsck ',self.commands())
+    rc,out=self.interactive(['install',run],[('Proceed without a completed antivirus scan? [y/N]:','n')]);self.assertNotEqual(rc,0,out);self.assert_no_writes()
+    rc,out=self.interactive(['install',run],[('Proceed without a completed antivirus scan? [y/N]:','Y')]+self.install_replies());self.assertEqual(rc,2,out)
+    self.assertIn('NOT SCANNED',out);self.assertNotIn('clamscan ',self.commands())
+ def test_failed_preparation_not_installable(self):
+    r,run=self.prepare_run(extra={'MOCK_AV_EXIT':'1','MOCK_AV_ARCHIVE':'root.tar'})
+    self.assertEqual(r.returncode,1,r.stdout);self.assertEqual((run/'clamav.status').read_text(),'failed\n');self.assertFalse((run/'prepared.sha256').exists())
+    r=self.invoke('install',run);self.assertEqual(r.returncode,1,r.stdout);self.assertIn('No completed preparation record',r.stdout);self.assert_no_writes()
+ def test_check_only_not_installable(self):
+    r=self.invoke('check',self.rom,self.sha);self.assertEqual(r.returncode,0,r.stdout)
+    self.assertNotIn('clamscan ',self.commands())
+    run=next((self.p/'state'/'bananarchy-toolkit').glob('run-*'))
+    r=self.invoke('install',run);self.assertEqual(r.returncode,1,r.stdout);self.assertIn('No completed preparation record',r.stdout);self.assert_no_writes()
+    r=self.invoke('install',self.rom);self.assertEqual(r.returncode,1,r.stdout);self.assert_no_writes()
+ def test_prepared_image_tamper_rejected(self):
+    r,run=self.prepare_run();self.assertEqual(r.returncode,0,r.stdout)
+    with pathlib.Path((run/'flash-path').read_text().strip()).open('r+b') as f:f.write(b'TAMPER')
+    rc,out=self.interactive(['install',run],self.install_replies()[:2]);self.assertEqual(rc,1,out);self.assertIn('Prepared image changed',out);self.assert_no_writes()
+ def test_prepared_evidence_tamper_rejected(self):
+    r,run=self.prepare_run();self.assertEqual(r.returncode,0,r.stdout)
+    (run/'clamav.status').write_text('skipped\n')
+    r=self.invoke('install',run);self.assertEqual(r.returncode,1,r.stdout);self.assertIn('Prepared evidence changed',r.stdout);self.assert_no_writes()
+ def test_prepared_target_changes_rejected(self):
+    r,run=self.prepare_run();self.assertEqual(r.returncode,0,r.stdout)
+    for extra in ({'MOCK_CAP':'1400000000'},{'MOCK_FASTBOOT_SERIAL':'OTHER'}):
+        r=self.invoke('install',run,extra=extra);self.assertEqual(r.returncode,1,r.stdout);self.assertIn('Prepared target or partition capacity changed',r.stdout);self.assert_no_writes()
+ def test_no_clamav_does_not_skip_filesystem_failure(self):
+    r,run=self.prepare_run(skip=True,extra={'MOCK_FSCK_FAIL':'1'});self.assertEqual(r.returncode,1,r.stdout)
+    self.assertFalse((run/'prepared.sha256').exists());self.assert_no_writes()
  def test_layout_and_checksum(self):
     self.assertEqual(ri.layout(self.rom),[(2048,8192),(10240,16384)])
     with self.assertRaisesRegex(ValueError,'SHA-256 mismatch'):ri.stage(self.rom,self.p/'out.img','0'*64)
@@ -223,8 +277,8 @@ class ToolkitTests(unittest.TestCase):
             scans=[line for line in self.commands().splitlines() if line.startswith('clamscan ')]
             self.assertEqual(len(scans),1 if archive=='boot.tar' else 2)
             self.assertTrue(scans[-1].endswith('/'+archive))
- def test_insufficient_storage_blocks_check_and_install(self):
-    for action in ('check','install'):
+ def test_insufficient_storage_blocks_check_and_prepare(self):
+    for action in ('check','prepare'):
         with self.subTest(action=action):
             r=self.invoke(action,self.rom,self.sha,extra={'MOCK_DF_AVAILABLE':'11999999999'})
             self.assertEqual(r.returncode,1,r.stdout);self.assertIn('Need at least 12 GB free',r.stdout)
@@ -263,35 +317,52 @@ class ToolkitTests(unittest.TestCase):
     self.assertIn('mock ADB enumeration error',r.stdout);self.assertIn('WARNING: ADB enumeration failed',r.stdout)
  def test_post_adb_cold_daemon_releases_lock(self):
     replies=self.install_replies()[:3]+[('Transport [ssh/adb]','adb')]
-    rc,out=self.interactive(['install',self.rom,self.sha],replies,{'MOCK_ADB_DAEMON':str(self.p/'adb-daemon.pid')})
+    rc,out=self.interactive(self.install_args(),replies,{'MOCK_ADB_DAEMON':str(self.p/'adb-daemon.pid')})
     self.assertEqual(rc,2,out);self.assertIn('Manifest comparison passed',out)
     pid=int((self.p/'adb-daemon.pid').read_text());os.kill(pid,0)
     lock=self.p/'state'/'bananarchy-toolkit'/'device.lock'
     self.assertEqual(subprocess.run(['flock','-n',str(lock),'true']).returncode,0,'daemon retained device-operation lock')
  def test_cancel_clean(self):
-    rc,out=self.interactive(['clean'],[('Type ERASE-TESTSERIAL','NO')]);self.assertNotEqual(rc,0,out);self.assertNotIn('erase userdata',self.commands())
+    for answer in ('n','N','','yes','invalid'):
+        with self.subTest(answer=answer):
+            rc,out=self.interactive(['clean'],[('Erase userdata and system on device TESTSERIAL? [y/N]:',answer)])
+            self.assertEqual(rc,1,out);self.assertIn('Cancelled',out);self.assert_no_writes()
+ def test_install_each_confirmation_can_cancel(self):
+    r,run=self.prepare_run(skip=True,sha='');self.assertEqual(r.returncode,0,r.stdout)
+    prompts=[('Proceed without a completed antivirus scan? [y/N]:','y'),
+             ('Proceed without a trusted publisher checksum? [y/N]:','Y')]+self.install_replies()[:2]
+    for index,answer in enumerate(('n','N','','invalid')):
+        with self.subTest(gate=index,answer=answer):
+            rc,out=self.interactive(['install',run],prompts[:index]+[(prompts[index][0],answer)])
+            self.assertEqual(rc,1,out);self.assertIn('Cancelled',out);self.assert_no_writes()
+            self.assertFalse((run/'install-started').exists())
+ def test_reboot_confirmation(self):
+    prompt='Reboot device TESTSERIAL? [y/N]:'
+    rc,out=self.interactive(['reboot'],[(prompt,'')]);self.assertEqual(rc,1,out);self.assert_no_writes()
+    rc,out=self.interactive(['reboot'],[(prompt,'y')]);self.assertEqual(rc,0,out)
+    self.assertIn('fastboot -s TESTSERIAL reboot',self.commands())
  def test_clean_allowlist(self):
-    rc,out=self.interactive(['clean'],[('Type ERASE-TESTSERIAL','ERASE-TESTSERIAL')]);self.assertEqual(rc,0,out)
+    rc,out=self.interactive(['clean'],[('Erase userdata and system on device TESTSERIAL? [y/N]:','Y')]);self.assertEqual(rc,0,out)
     writes=[x for x in self.commands().splitlines() if ' erase ' in x or ' flash ' in x or ' reboot' in x];self.assertEqual(writes,['fastboot -s TESTSERIAL erase userdata','fastboot -s TESTSERIAL erase system'])
  def test_flash_failure_stops(self):
-    rc,out=self.interactive(['install',self.rom,self.sha],[('Type REVIEWED-FINDINGS','REVIEWED-FINDINGS'),('Type INSTALL-TESTSERIAL','INSTALL-TESTSERIAL')],{'MOCK_FLASH_FAIL':'1'});self.assertNotEqual(rc,0,out);self.assertIn('Flash failed',out);self.assertNotIn('erase system',self.commands());self.assertNotIn(' reboot',self.commands())
+    rc,out=self.interactive(self.install_args(),[('Have you reviewed the security findings? [y/N]:','y'),('Erase userdata/system and install on device TESTSERIAL? [y/N]:','Y')],{'MOCK_FLASH_FAIL':'1'});self.assertNotEqual(rc,0,out);self.assertIn('Flash failed',out);self.assertNotIn('erase system',self.commands());self.assertNotIn(' reboot',self.commands())
  def test_install_post_attempt(self):
-    rc,out=self.interactive(['install',self.rom,self.sha],[('Type REVIEWED-FINDINGS','REVIEWED-FINDINGS'),('Type INSTALL-TESTSERIAL','INSTALL-TESTSERIAL'),('Continue:',''),('Transport [ssh/adb]','ssh'),('USB SSH destination',''),('SSH port','')]);self.assertEqual(rc,2,out);self.assertIn('VERDICT: VERIFICATION INCOMPLETE',out);self.assertIn('Manifest comparison passed',out)
+    rc,out=self.interactive(self.install_args(),[('Have you reviewed the security findings? [y/N]:','y'),('Erase userdata/system and install on device TESTSERIAL? [y/N]:','Y'),('Continue:',''),('Transport [ssh/adb]','ssh'),('USB SSH destination',''),('SSH port','')]);self.assertEqual(rc,2,out);self.assertIn('VERDICT: VERIFICATION INCOMPLETE',out);self.assertIn('Manifest comparison passed',out)
     self.assertIn('erase system',self.commands());self.assertIn(' reboot',self.commands());self.assertIn('sha256sum -c',self.commands())
  def install_replies(self):
-    return [('Type REVIEWED-FINDINGS','REVIEWED-FINDINGS'),('Type INSTALL-TESTSERIAL','INSTALL-TESTSERIAL'),('Continue:',''),('Transport [ssh/adb]','ssh'),('USB SSH destination',''),('SSH port','')]
+    return [('Have you reviewed the security findings? [y/N]:','y'),('Erase userdata/system and install on device TESTSERIAL? [y/N]:','Y'),('Continue:',''),('Transport [ssh/adb]','ssh'),('USB SSH destination',''),('SSH port','')]
  def test_post_requires_completed_flash(self):
     r=self.invoke('check',self.rom,self.sha);self.assertEqual(r.returncode,0,r.stdout)
     run=next((self.p/'state'/'bananarchy-toolkit').glob('run-*'))
     r=self.invoke('post',run);self.assertEqual(r.returncode,1,r.stdout);self.assertIn('No completed flash record',r.stdout);self.assertNotIn('ssh ',self.commands())
  def test_post_hash_mismatch(self):
-    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_HASH_FAIL':'1'});self.assertEqual(rc,1,out);self.assertIn('VERDICT: FAILED',out)
+    rc,out=self.interactive(self.install_args(),self.install_replies(),{'MOCK_HASH_FAIL':'1'});self.assertEqual(rc,1,out);self.assertIn('VERDICT: FAILED',out)
  def test_post_hash_unreadable(self):
-    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_HASH_UNREADABLE':'1'});self.assertEqual(rc,1,out);self.assertIn('could not be read',out)
+    rc,out=self.interactive(self.install_args(),self.install_replies(),{'MOCK_HASH_UNREADABLE':'1'});self.assertEqual(rc,1,out);self.assertIn('could not be read',out)
  def test_post_sudo_unavailable(self):
-    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_NO_SUDO':'1'});self.assertEqual(rc,2,out);self.assertNotIn('Manifest comparison passed',out)
+    rc,out=self.interactive(self.install_args(),self.install_replies(),{'MOCK_NO_SUDO':'1'});self.assertEqual(rc,2,out);self.assertNotIn('Manifest comparison passed',out)
  def assert_unbound(self,extra):
-    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),extra)
+    rc,out=self.interactive(self.install_args(),self.install_replies(),extra)
     self.assertEqual(rc,2,out);self.assertIn('flashed-device binding unproven',out)
     self.assertIn('not attributed to flashed device',out);self.assertNotIn('VERDICT: FAILED',out)
     for check in ('sha256sum -c','dmesg','mmcli'):
@@ -310,20 +381,20 @@ class ToolkitTests(unittest.TestCase):
     self.assertIn('failure=1',out);self.assertIn('Kernel/filesystem failure reported',out)
  def test_post_adb_uses_boot_identity_not_transport_serial(self):
     replies=self.install_replies()[:3]+[('Transport [ssh/adb]','adb')]
-    rc,out=self.interactive(['install',self.rom,self.sha],replies,{'MOCK_HASH_FAIL':'1','MOCK_LIVE_EVIDENCE':'cmdline=BOOT123'})
+    rc,out=self.interactive(self.install_args(),replies,{'MOCK_HASH_FAIL':'1','MOCK_LIVE_EVIDENCE':'cmdline=BOOT123'})
     self.assertEqual(rc,1,out);self.assertIn('Live boot serial evidence matches',out);self.assertIn('ADBTRANSPORT',out)
  def test_post_legacy_record_continues_unbound(self):
-    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies());self.assertEqual(rc,2,out)
+    rc,out=self.interactive(self.install_args(),self.install_replies());self.assertEqual(rc,2,out)
     run=next((self.p/'state'/'bananarchy-toolkit').glob('run-*'));(run/'flashed-serialno').unlink()
     rc,out=self.interactive(['post',run],self.install_replies()[3:]);self.assertEqual(rc,2,out);self.assertIn('flashed-device binding unproven',out);self.assertIn('Manifest comparison passed',out)
  def test_post_modem_failed(self):
-    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_MODEM_FAIL':'1'});self.assertEqual(rc,1,out);self.assertIn('FAIL: modem failed',out)
+    rc,out=self.interactive(self.install_args(),self.install_replies(),{'MOCK_MODEM_FAIL':'1'});self.assertEqual(rc,1,out);self.assertIn('FAIL: modem failed',out)
  def test_post_modem_idle(self):
-    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_MODEM_IDLE':'1'});self.assertEqual(rc,2,out);self.assertIn('cellular registration not established',out)
+    rc,out=self.interactive(self.install_args(),self.install_replies(),{'MOCK_MODEM_IDLE':'1'});self.assertEqual(rc,2,out);self.assertIn('cellular registration not established',out)
  def test_post_kernel_failure(self):
-    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),{'MOCK_KERNEL_FAIL':'1'});self.assertEqual(rc,1,out);self.assertIn('Kernel/filesystem failure reported',out)
+    rc,out=self.interactive(self.install_args(),self.install_replies(),{'MOCK_KERNEL_FAIL':'1'});self.assertEqual(rc,1,out);self.assertIn('Kernel/filesystem failure reported',out)
  def harden_replies(self):
-    return self.install_replies()+[('Type HARDEN-USB','HARDEN-USB')]
+    return self.install_replies()+[('Apply USB-only SSH hardening? [y/N]:','y')]
  def test_hardening_explicit_consent_and_fresh_sessions(self):
     # Execute exact outer command; fake sudo checks payload bytes, never executes them.
     f=self.bin/'id';f.write_text('#!/bin/sh\nprintf "1000\\n"\n');f.chmod(0o755)
@@ -335,21 +406,21 @@ assert args[2]==pathlib.Path(os.environ['HARDEN_SOURCE']).read_text().rstrip('\\
 assert args[4] in ('apply','commit','verify') and args[5]=='172.16.42.2 40000 172.16.42.1 22'
 assert args[6]==args[2] and args[7]=='BOOT123'
 """);f.chmod(0o755)
-    rc,out=self.interactive(['install',self.rom,self.sha],self.harden_replies(),{'MOCK_HARDEN_READY':'1','MOCK_HARDEN_EXEC':'1','HARDEN_SOURCE':str(BASE/'security-hardening.sh')})
+    rc,out=self.interactive(self.install_args(),self.harden_replies(),{'MOCK_HARDEN_READY':'1','MOCK_HARDEN_EXEC':'1','HARDEN_SOURCE':str(BASE/'security-hardening.sh')})
     self.assertEqual(rc,2,out);self.assertIn('USB-only SSH hardening verified by fresh connection',out)
     run=next((self.p/'state'/'bananarchy-toolkit').glob('run-*'));self.assertEqual((run/'security-hardening.status').read_text(),'committed\n')
     logs=''.join(f.read_text() for f in run.glob('log-*.txt'));self.assertNotIn('MOCK PRIVATE TERMINAL OUTPUT',logs)
     rc,out=self.interactive(['post',run],self.install_replies()[3:],{'MOCK_HARDEN_READY':'1'})
-    self.assertEqual(rc,2,out);self.assertIn('Security hardening verified again',out);self.assertNotIn('Type HARDEN-USB',out)
+    self.assertEqual(rc,2,out);self.assertIn('Security hardening verified again',out);self.assertNotIn('Apply USB-only SSH hardening? [y/N]:',out)
  def test_hardening_decline_never_runs_privileged_stage(self):
-    rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies()+[('Type HARDEN-USB','')],{'MOCK_HARDEN_READY':'1'})
+    rc,out=self.interactive(self.install_args(),self.install_replies()+[('Apply USB-only SSH hardening? [y/N]:','')],{'MOCK_HARDEN_READY':'1'})
     self.assertEqual(rc,2,out);self.assertIn('declined/skipped',out);self.assertNotIn('payload=',self.commands())
  def test_hardening_unbound_or_hash_failure_never_mutates(self):
     for env in ({'MOCK_HARDEN_READY':'1','MOCK_LIVE_EVIDENCE':'dt=OTHER'}, {'MOCK_HARDEN_READY':'1','MOCK_HASH_FAIL':'1'}):
-     rc,out=self.interactive(['install',self.rom,self.sha],self.install_replies(),env)
+     rc,out=self.interactive(self.install_args(),self.install_replies(),env)
      self.assertIn('security hardening not attempted',out);self.assertNotIn('payload=',self.commands())
  def test_hardening_apply_failure_never_commits(self):
-    rc,out=self.interactive(['install',self.rom,self.sha],self.harden_replies(),{'MOCK_HARDEN_READY':'1','MOCK_HARDEN_FAIL':'apply'})
+    rc,out=self.interactive(self.install_args(),self.harden_replies(),{'MOCK_HARDEN_READY':'1','MOCK_HARDEN_FAIL':'apply'})
     self.assertEqual(rc,2,out);self.assertIn('hardening apply failed',out);self.assertNotIn('hardening commit ',self.commands())
     run=next((self.p/'state'/'bananarchy-toolkit').glob('run-*'));self.assertEqual((run/'security-hardening.status').read_text(),'pending\n')
  def test_hardening_expected_inventory_only(self):

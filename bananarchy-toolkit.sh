@@ -14,11 +14,12 @@ die(){ say "ERROR: $*" >&2; exit 1; }
 need(){ local c; for c; do command -v "$c" >/dev/null || die "Missing dependency: $c"; done; }
 cmd(){ printf '+ '; printf '%q ' "$@"; printf '\n'; "$@"; }
 ask(){ printf '%s' "$1" >&2; IFS= read -r REPLY </dev/tty || die 'Interactive terminal required'; }
-confirm(){ ask "Type $1 exactly to continue: "; [[ $REPLY == "$1" ]] || die 'Cancelled; no further changes'; }
+ask_yes(){ ask "$1 [y/N]: "; [[ $REPLY == y || $REPLY == Y ]]; }
+confirm(){ ask_yes "$1" || die 'Cancelled; no further changes'; }
 # Never run untrusted-image parsing or SSH with host root privileges.
 [[ $EUID != 0 ]] || die 'Run as your normal laptop user, not sudo/root.'
 usage(){ cat <<'EOF'
-Usage: ./bananarchy-toolkit.sh [menu|detect|check ROM [SHA256]|prepare ROM [SHA256]|install ROM [SHA256]|clean|post RUN_DIRECTORY|modem|health|reboot|adb-fastboot]
+Usage: ./bananarchy-toolkit.sh [menu|detect|check ROM [SHA256]|prepare [--no-clamav] ROM [SHA256]|install RUN_DIRECTORY|clean|post RUN_DIRECTORY|modem|health|reboot|adb-fastboot]
 Default: interactive menu, verbose logging. Use a trusted publisher checksum when available.
 Supported: Nokia 8110 4G (Argon), Bananarchy MBR images, installed LK2nd.
 EOF
@@ -76,16 +77,56 @@ identify(){
  say "Capacity userdata=$CAP bytes, system=$SYS_CAP bytes"
 }
 prepare(){
- local rom=$1 sha=$2 cap=$3
+ local rom=$1 sha=$2 cap=$3 skip=${4:-no}
+ local -a options=()
+ [[ $skip == no ]] || options+=(--no-clamav)
  need python3 e2fsck resize2fs guestfish sha256sum
  [[ -f $rom ]] || die 'ROM not found'
  # Fixed private workspace; conservative free space requirement.
  local avail; avail=$(df -PB1 "$RUN" | awk 'NR==2 {print $4}')
  [[ $avail =~ ^[0-9]+$ && $avail -ge 12000000000 ]] || die 'Need at least 12 GB free in the state directory for staging and inspection'
- cmd python3 "$BASE/rom_inspect.py" prepare "$rom" "$RUN" "$cap" "$sha"
+ cmd python3 "$BASE/rom_inspect.py" prepare "$rom" "$RUN" "$cap" "$sha" "${options[@]}"
  IFS= read -r IMAGE < "$RUN/flash-path"; IFS= read -r EXPECTED < "$RUN/flash.sha256"
  [[ $IMAGE == "$RUN/original.img" || $IMAGE == "$RUN/compact.img" ]] || die 'Unexpected prepared image path'
  say "Review findings in $RUN/findings.txt. Heuristics are not a safety guarantee."
+}
+# A completed preparation binds the exact candidate and its review evidence to
+# the target. Local checksums detect accidental changes, not a hostile host user.
+receipt_files=(flash-path flash.sha256 clamav.status manifest.sha256 startup-paths.txt version findings.txt prepared-target prepared-publisher)
+receipt_digest(){
+ local f
+ for f in "${receipt_files[@]}"; do
+   [[ -f $RUN/$f && ! -L $RUN/$f ]] || return 1
+ done
+ (cd "$RUN" && sha256sum -- "${receipt_files[@]}")
+}
+record_preparation(){
+ printf '%s\n' "$SERIAL" "$CAP" "$SYS_CAP" > "$RUN/prepared-target"
+ printf '%s\n' "$1" > "$RUN/prepared-publisher"
+ receipt_digest > "$RUN/prepared.sha256.tmp" || die 'Could not record preparation'
+ mv -- "$RUN/prepared.sha256.tmp" "$RUN/prepared.sha256"
+ printf "Preparation complete. Install using: %q install %q\n" "$SELF" "$RUN"
+}
+load_preparation(){
+ local actual saved
+ [[ -f $RUN/prepared.sha256 && ! -L $RUN/prepared.sha256 ]] || die 'No completed preparation record; run prepare first'
+ [[ ! -e $RUN/install-started && ! -L $RUN/install-started && ! -e $RUN/flashed-serial && ! -e $RUN/security-hardening.status ]] || die 'Installation already attempted; use a fresh preparation'
+ actual=$(receipt_digest) || die 'Prepared evidence missing or invalid'
+ saved=$(cat -- "$RUN/prepared.sha256") || die 'Cannot read preparation record'
+ [[ $actual == "$saved" ]] || die 'Prepared evidence changed'
+ IFS= read -r IMAGE < "$RUN/flash-path"; IFS= read -r EXPECTED < "$RUN/flash.sha256"
+ [[ $IMAGE == "$RUN/original.img" || $IMAGE == "$RUN/compact.img" ]] || die 'Unexpected prepared image path'
+ [[ -f $IMAGE && ! -L $IMAGE && $EXPECTED =~ ^[0-9a-f]{64}$ ]] || die 'Invalid prepared image or checksum'
+ IFS= read -r AV_STATUS < "$RUN/clamav.status"
+ case "$AV_STATUS" in passed|skipped|unavailable) ;; *) die 'ClamAV preparation did not complete';; esac
+ IFS= read -r PUBLISHER < "$RUN/prepared-publisher"
+ [[ -z $PUBLISHER || $PUBLISHER =~ ^[0-9a-fA-F]{64}$ ]] || die 'Invalid publisher checksum record'
+}
+verify_prepared_target(){
+ local expected actual
+ expected=$(cat -- "$RUN/prepared-target")
+ actual=$(printf '%s\n' "$SERIAL" "$CAP" "$SYS_CAP")
+ [[ $actual == "$expected" ]] || die 'Prepared target or partition capacity changed'
 }
 verify_image(){ local now; now=$(sha256sum -- "$IMAGE"); [[ ${now%% *} == "$EXPECTED" ]] || die 'Prepared image changed'; [[ $(stat -c %s "$IMAGE") -le $CAP ]] || die 'Prepared image exceeds current capacity'; }
 # ADB enumeration may launch a detached daemon. Keep it off the logging pipes
@@ -288,8 +329,7 @@ security_stage(){
  say 'Security hardening is recommended: remove the identified third-party SSH key, restrict SSH to usb0, disable root/debug SSH, and change the default password.'
  say 'Keep Wi-Fi/mobile data disconnected. A five-minute rollback watchdog protects an uncommitted configuration; do not reboot during this transaction.'
  say 'Sudo and password prompts go directly to the terminal and are intentionally excluded from logs.'
- ask 'Type HARDEN-USB to apply USB-only security hardening (Enter skips): '
- if [[ $REPLY != HARDEN-USB ]]; then say 'INCOMPLETE: security hardening declined/skipped; original SSH exposure may remain.'; return 2; fi
+ if ! ask_yes 'Apply USB-only SSH hardening?'; then say 'INCOMPLETE: security hardening declined/skipped; original SSH exposure may remain.'; return 2; fi
  evidence=$(remote "$(serial_script)") || return 2
  serial_binding "$recorded" "$evidence" || { say 'INCOMPLETE: device binding changed; no hardening attempted.'; return 2; }
  printf '%s\n' pending > "$RUN/security-hardening.status"
@@ -368,18 +408,29 @@ post(){
  return 2
 }
 install(){
- local rom=$1 sha=$2 original_serial serialno
- identify; original_serial=$SERIAL
- prepare "$rom" "$sha" "$CAP"
- [[ -n $sha ]] || { say 'No trusted checksum: authenticity not established.'; confirm UNVERIFIED-PUBLISHER; }
- confirm REVIEWED-FINDINGS
+ local original_serial serialno original_receipt
+ load_preparation
+ original_receipt=$(cat -- "$RUN/prepared.sha256")
+ identify; original_serial=$SERIAL; verify_prepared_target
+ say "Using completed preparation: $RUN"
+ say "Review findings in $RUN/findings.txt"
+ case "$AV_STATUS" in
+ passed) say 'ClamAV: passed during preparation (not proof of safety)';;
+ skipped|unavailable) say "WARNING: ClamAV NOT SCANNED ($AV_STATUS); do not install known-detected or untrusted ROMs."; confirm 'Proceed without a completed antivirus scan?';;
+ esac
+ [[ -n $PUBLISHER ]] || { say 'No trusted checksum: authenticity not established.'; confirm 'Proceed without a trusted publisher checksum?'; }
+ confirm 'Have you reviewed the security findings?'
  say 'Remove microSD and SIM; ensure battery is charged, cable reliable, personal data backed up. Erasing userdata and system removes the existing OS/data. No other partition is written.'
- confirm "INSTALL-$SERIAL"
- # Reidentify after potentially long image preparation and user confirmation.
+ confirm "Erase userdata/system and install on device $SERIAL?"
+ # Reidentify after user confirmation.
  identify; [[ $SERIAL == "$original_serial" ]] || die 'Connected device changed'
+ # Revalidate all evidence before the first destructive command.
+ load_preparation; verify_prepared_target
+ [[ $(cat -- "$RUN/prepared.sha256") == "$original_receipt" ]] || die 'Preparation record changed after confirmation'
  serialno=$(getvar serialno || true)
  if ! valid_serial "$serialno"; then serialno=''; say 'Bootloader serialno unavailable; later device binding may be incomplete.'; fi
  verify_image
+ printf '%s\n' started > "$RUN/install-started"
  say 'Beginning destructive operation. Do not disconnect.'
  cmd "${FB[@]}" erase userdata || die 'userdata erase failed; no flash/reboot attempted'
  cmd "${FB[@]}" flash userdata "$IMAGE" || die 'Flash failed; remain in Fastboot; do not boot partial image'
@@ -395,7 +446,7 @@ install(){
 clean(){
  identify; local saved=$SERIAL
  say 'This erases userdata and system only. The device may have no bootable OS afterward. Not secure sanitization. No automatic reboot.'
- confirm "ERASE-$SERIAL"
+ confirm "Erase userdata and system on device $SERIAL?"
  identify; [[ $SERIAL == "$saved" ]] || die 'Device changed'
  cmd "${FB[@]}" erase userdata || die 'userdata erase failed'
  cmd "${FB[@]}" erase system || die 'system erase failed'
@@ -408,10 +459,10 @@ menu(){
 
 BANANARCHY ROM TOOLKIT — verbose mode
  1 Detect Fastboot / ADB device
- 2 Check ROM integrity, compatibility and suspicious content
- 3 Check capacity and prepare compact ROM (no flash)
+ 2 Check ROM integrity, compatibility and suspicious content (no ClamAV)
+ 3 Check capacity and prepare ROM (optional ClamAV, no flash)
  4 Clean target device (userdata + system only)
- 5 Clean install (mandatory pre/post checks)
+ 5 Install from completed preparation (mandatory checks)
  6 Repeat post-install verification
  7 Modem and SIM status
  8 Device health and kernel logs
@@ -423,7 +474,10 @@ EOF
  ask 'Select: '; n=$REPLY
  case "$n" in
  1) "$SELF" detect || true;;
- 2|3|5) ask 'ROM ZIP/IMG path (no shell quotes): '; rom=$REPLY; rom=${rom/#\~/$HOME}; ask 'Trusted SHA-256 (blank if unavailable): '; sha=$REPLY; case "$n" in 2) "$SELF" check "$rom" "$sha" || true;; 3) "$SELF" prepare "$rom" "$sha" || true;; 5) "$SELF" install "$rom" "$sha" || true;; esac;;
+ 2|3) ask 'ROM ZIP/IMG path (no shell quotes): '; rom=$REPLY; rom=${rom/#\~/$HOME}; ask 'Trusted SHA-256 (blank if unavailable): '; sha=$REPLY
+      if [[ $n == 2 ]]; then "$SELF" check "$rom" "$sha" || true
+      else ask 'Run ClamAV? [Y/n]: '; case "$REPLY" in ''|y|Y) "$SELF" prepare "$rom" "$sha" || true;; n|N) "$SELF" prepare --no-clamav "$rom" "$sha" || true;; *) say 'Invalid selection';; esac; fi;;
+ 5) ask 'Completed preparation run directory: '; dir=$REPLY; dir=${dir/#\~/$HOME}; "$SELF" install "$dir" || true;;
  4) "$SELF" clean || true;;
  6) ask 'Run directory printed at installation: '; dir=$REPLY; "$SELF" post "$dir" || true;;
  7) "$SELF" modem || true;; 8) "$SELF" health || true;; 9) "$SELF" reboot || true;; 10) "$SELF" adb-fastboot || true;;
@@ -436,11 +490,11 @@ main(){
  local action=${1:-menu}; shift || true
  case "$action" in menu) menu; return;; -h|--help|help) usage; return;; esac
  need python3 timeout sha256sum
- if [[ $action == install || $action == clean || $action == reboot || $action == adb-fastboot || $action == post ]]; then
+ if [[ $action == prepare || $action == install || $action == clean || $action == reboot || $action == adb-fastboot || $action == post ]]; then
    need flock; exec 9>"$STATE/device.lock"; flock -n 9 || die 'Another device operation is running'
  fi
- if [[ $action == post ]]; then
-   [[ $# == 1 ]] || die 'Supply run directory'; RUN=$(realpath -- "$1"); [[ $RUN == "$STATE"/run-* && -d $RUN ]] || die 'Use an existing toolkit run directory'
+ if [[ $action == post || $action == install ]]; then
+   [[ $# == 1 ]] || die 'Supply run directory'; RUN=$(realpath -- "$1"); [[ $(dirname -- "$RUN") == "$STATE" && ${RUN##*/} == run-* && -d $RUN ]] || die 'Use an existing toolkit run directory'
  else new_run; fi
  local logfile; logfile=$(mktemp "$RUN/log-XXXXXX.txt"); printf '%s\n' "$logfile" > "$STATE/latest-log"
  exec 3>&1 4>&2
@@ -451,14 +505,15 @@ main(){
  say "Verbose log: $logfile"
  case "$action" in
  detect) if command -v fastboot >/dev/null; then timeout 15 fastboot devices -l || true; fi; if command -v adb >/dev/null; then adb_list || say "WARNING: ADB enumeration failed" >&2; fi; if command -v fastboot >/dev/null && timeout 15 fastboot devices | grep -q fastboot; then identify; else say "No Fastboot device; ADB detection is shown above."; fi;;
- check) [[ $# -ge 1 && $# -le 2 ]] || die 'Supply ROM [SHA256]'; prepare "$1" "${2:-}" 0;;
- prepare) [[ $# -ge 1 && $# -le 2 ]] || die 'Supply ROM [SHA256]'; identify; prepare "$1" "${2:-}" "$CAP";;
- install) [[ $# -ge 1 && $# -le 2 ]] || die 'Supply ROM [SHA256]'; install "$1" "${2:-}";;
+ check) [[ $# -ge 1 && $# -le 2 ]] || die 'Supply ROM [SHA256]'; prepare "$1" "${2:-}" 0 yes;;
+ prepare) local skip=no; if [[ ${1:-} == --no-clamav ]]; then skip=yes; shift; fi
+          [[ $# -ge 1 && $# -le 2 && $1 != --* ]] || die 'Supply [--no-clamav] ROM [SHA256]'; identify; prepare "$1" "${2:-}" "$CAP" "$skip"; record_preparation "${2:-}";;
+ install) install;;
  clean) clean;;
  post) post;;
  modem|health) remote_setup; identity_live || die 'Live target not verified'; "$action";;
- reboot) identify; confirm "REBOOT-$SERIAL"; cmd "${FB[@]}" reboot;;
- adb-fastboot) remote_setup; [[ $TRANSPORT == adb ]] || die 'Select adb'; identity_live || die 'Live target not verified'; confirm "BOOTLOADER-$ASERIAL"; cmd adb -s "$ASERIAL" reboot bootloader 3>&- 4>&- 9>&-; say 'Enter visible LK2nd Fastboot menu if necessary; then select install.';;
+ reboot) identify; confirm "Reboot device $SERIAL?"; cmd "${FB[@]}" reboot;;
+ adb-fastboot) remote_setup; [[ $TRANSPORT == adb ]] || die 'Select adb'; identity_live || die 'Live target not verified'; confirm "Reboot device $ASERIAL to bootloader?"; cmd adb -s "$ASERIAL" reboot bootloader 3>&- 4>&- 9>&-; say 'Enter visible LK2nd Fastboot menu if necessary; then prepare and select install.';;
  *) usage; die 'Unknown action';;
  esac
 }
