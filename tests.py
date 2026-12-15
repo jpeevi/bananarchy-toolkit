@@ -22,7 +22,7 @@ def image(path,root_mib=8):
             s=bytearray(1024); struct.pack_into('<I',s,4,n*512//4096); struct.pack_into('<I',s,24,2); s[56:58]=b'\x53\xef'; s[120:120+len(label)]=label; f.seek(start*512+1024); f.write(s)
 
 MOCK=r'''#!/usr/bin/env python3
-import os,sys,pathlib,shutil,struct,subprocess,time
+import os,sys,pathlib,shutil,struct,subprocess,time,signal
 n=pathlib.Path(sys.argv[0]).name; a=sys.argv[1:]; e=os.environ
 with open(e['MOCK_LOG'],'a') as f:f.write(n+' '+ ' '.join(a)+'\n')
 if n=='df':
@@ -44,9 +44,15 @@ if n=='fastboot':
   k=a[1]; d={'product':'MSM8909','lk2nd:model':'Nokia 8110 4G','lk2nd:device':'nokia-argon','lk2nd:version':'test','version-bootloader':'lk2nd','serialno':e.get('MOCK_BOOT_SERIAL','BOOT123'),'partition-size:userdata':e.get('MOCK_CAP','0x57de9600'),'partition-size:system':'0x32000000'}
   if e.get('MOCK_WRONG'):d.update({'lk2nd:model':'Nokia 2720 Flip','lk2nd:device':'nokia-beatles'})
   print(k+': '+d.get(k,''),file=sys.stderr); sys.exit(0)
+ if a[0]=='flash' and e.get('MOCK_FLASH_WAIT'):
+  # Simulate a runtime that restores default signal handlers itself.
+  signal.signal(signal.SIGINT,signal.SIG_DFL);signal.signal(signal.SIGTERM,signal.SIG_DFL)
+  print('MOCK write in progress',flush=True);time.sleep(1);print('MOCK write finished',flush=True)
  if a[0]=='flash' and e.get('MOCK_FLASH_FAIL'):print('FAILED',file=sys.stderr);sys.exit(1)
  print('OKAY');sys.exit(0)
 if n=='e2fsck':
+ if e.get('MOCK_FSCK_WAIT'):
+  child=subprocess.Popen(['sleep','60']);pathlib.Path(e['MOCK_FSCK_WAIT']).write_text(str(child.pid));print('MOCK fsck waiting',flush=True);time.sleep(60)
  sys.exit(0 if not e.get('MOCK_FSCK_FAIL') else 4)
 if n=='resize2fs':
  if e.get('MOCK_FORCE') and '-f' not in a:print('New size smaller than minimum size');sys.exit(1)
@@ -68,7 +74,11 @@ if n=='ssh':
  if c.startswith('result=0; for b in minimal-tui'):print('MOCK TUI diagnostics');sys.exit(0)
  if c=='/usr/local/sbin/minimal-reboot fastboot':sys.exit(0)
  if 'serial-number' in c:print(e.get('MOCK_LIVE_EVIDENCE','dt=BOOT123'));sys.exit(0)
- if 'compatible' in c:print('nokia,argon');sys.exit(0)
+ if 'compatible' in c:
+  if e.get('MOCK_SSH_PROMPT'):
+   with open('/dev/tty','w') as tty:tty.write('MOCK SSH host-key prompt: ');tty.flush()
+   with open('/dev/tty','r') as tty:tty.readline()
+  print('nokia,argon');sys.exit(0)
  if 'cat /etc/os-release' in c:print('ID="bananarchy"\nVERSION_ID="a1205"\narmv7l');sys.exit(0)
  if 'Backing:' in c:print('Backing: /dev/mmcblk0p39');sys.exit(0)
  if 'sha256sum -c' in c:
@@ -108,12 +118,14 @@ class ToolkitTests(unittest.TestCase):
     self.t.cleanup()
  def invoke(self,*a,extra=None):
     return subprocess.run([str(BASE/'minibanana-toolkit.sh'),*map(str,a)],env={**self.env,**(extra or {})},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=120)
- def interactive(self,args,replies,extra=None):
+ def interactive(self,args,replies,extra=None,limit=180):
     pid,fd=pty.fork()
-    if pid==0:os.execve(str(BASE/'minibanana-toolkit.sh'),[str(BASE/'minibanana-toolkit.sh'),*map(str,args)],{**self.env,**(extra or {})})
+    if pid==0:
+        if (extra or {}).get('MOCK_INHERIT_IGNORED_INT'):signal.signal(signal.SIGINT,signal.SIG_IGN)
+        os.execve(str(BASE/'minibanana-toolkit.sh'),[str(BASE/'minibanana-toolkit.sh'),*map(str,args)],{**self.env,**(extra or {})})
     data=b''; pos=0; start=time.monotonic(); status=None
     try:
-        while time.monotonic()-start<180:
+        while time.monotonic()-start<limit:
             if select.select([fd],[],[],0.2)[0]:
                 try:b=os.read(fd,65536)
                 except OSError as x:
@@ -122,7 +134,7 @@ class ToolkitTests(unittest.TestCase):
                 if not b:break
                 data+=b
                 while pos<len(replies) and replies[pos][0].encode() in data:
-                    os.write(fd,(replies[pos][1]+'\n').encode());pos+=1
+                    reply=replies[pos][1];os.write(fd,b'\x03' if reply=='\x03' else (reply+'\n').encode());pos+=1
             ended,st=os.waitpid(pid,os.WNOHANG)
             if ended:
                 status=os.waitstatus_to_exitcode(st)
@@ -310,6 +322,54 @@ class ToolkitTests(unittest.TestCase):
     self.assertNotIn(' erase ',self.commands());self.assertIn(' reboot',self.commands());self.assertIn('sha256sum -c',self.commands())
  def install_replies(self):
     return [('Have you reviewed the security findings? [y/N]:','y'),('Replace userdata and install on device TESTSERIAL? [y/N]:','Y'),('Continue:',''),('SSH identity file','')]
+ def assert_lock_released(self):
+    lock=self.p/'state'/'minibanana-toolkit'/'device.lock'
+    self.assertEqual(subprocess.run(['flock','-n',str(lock),'true']).returncode,0)
+ def test_interrupt_confirmation(self):
+    rc,out=self.interactive(['clean'],[('Erase userdata on device TESTSERIAL? [y/N]:','\x03')],limit=35)
+    self.assertEqual(rc,130,out);self.assertIn('Cancelled',out);self.assert_no_writes();self.assert_lock_released()
+ def test_interrupt_inherited_ignored_int(self):
+    rc,out=self.interactive(['clean'],[('Erase userdata on device TESTSERIAL? [y/N]:','\x03')],{'MOCK_INHERIT_IGNORED_INT':'1'},limit=35)
+    self.assertEqual(rc,130,out);self.assertIn('Cancelled',out);self.assert_no_writes();self.assert_lock_released()
+    run=next((self.p/'state'/'minibanana-toolkit').glob('run-*'))
+    self.assertIn('Cancelled',next(run.glob('log-*.txt')).read_text())
+ def test_interrupt_prepare(self):
+    childfile=self.p/'child-pid'
+    rc,out=self.interactive(['prepare','--no-clamav',self.rom,self.sha],[('MOCK fsck waiting','\x03')],{'MOCK_FSCK_WAIT':str(childfile)},limit=35)
+    self.assertEqual(rc,130,out);self.assertIn('Cancelled',out);self.assert_no_writes();self.assert_lock_released()
+    run=next((self.p/'state'/'minibanana-toolkit').glob('run-*'))
+    self.assertFalse((run/'prepared.sha256').exists())
+    status=pathlib.Path('/proc')/childfile.read_text()/'status'
+    if status.exists():self.assertRegex(status.read_text(),r'State:\s+Z')
+ def test_sigterm_inspector(self):
+    childfile=self.p/'term-child-pid'
+    with subprocess.Popen([str(BASE/'minibanana-toolkit.sh'),'prepare','--no-clamav',str(self.rom),self.sha],env={**self.env,'MOCK_FSCK_WAIT':str(childfile)},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True) as proc:
+        try:
+            deadline=time.monotonic()+20
+            while not childfile.exists() and time.monotonic()<deadline and proc.poll() is None:time.sleep(.05)
+            self.assertTrue(childfile.exists(),'inspection helper did not start')
+            proc.terminate();out,_=proc.communicate(timeout=8)
+            self.assertEqual(proc.returncode,143,out);self.assertIn('Cancelled',out)
+        finally:
+            if proc.poll() is None:proc.kill();proc.communicate(timeout=5)
+    self.assert_no_writes();self.assert_lock_released()
+    run=next((self.p/'state'/'minibanana-toolkit').glob('run-*'))
+    self.assertFalse((run/'prepared.sha256').exists())
+    status=pathlib.Path('/proc')/childfile.read_text()/'status'
+    if status.exists():self.assertRegex(status.read_text(),r'State:\s+Z')
+ def test_interrupt_ssh_and_resume(self):
+    args=self.install_args();run=args[1]
+    rc,out=self.interactive(args,self.install_replies()+[('MOCK SSH host-key prompt:','\x03')],{'MOCK_SSH_PROMPT':'1'},limit=45)
+    self.assertEqual(rc,130,out);self.assertIn('Resume read-only verification',out);self.assertTrue((run/'flashed-serial').exists());self.assert_lock_released()
+    rc,out=self.interactive(['post',run],[('SSH identity file',''),('MOCK SSH host-key prompt:','yes')],{'MOCK_SSH_PROMPT':'1'},limit=45)
+    self.assertEqual(rc,2,out);self.assertIn('Manifest comparison passed',out)
+    self.assertEqual(self.commands().count('flash userdata'),1);self.assert_lock_released()
+ def test_interrupt_active_flash_defers(self):
+    args=self.install_args();run=args[1]
+    rc,out=self.interactive(args,self.install_replies()[:2]+[('MOCK write in progress','\x03')],{'MOCK_FLASH_WAIT':'1'},limit=35)
+    self.assertEqual(rc,130,out);self.assertIn('MOCK write finished',out);self.assertTrue((run/'flashed-serial').exists());self.assertNotIn(' reboot',self.commands());self.assert_lock_released()
+    self.assertEqual(self.commands().count('flash userdata'),1);self.assertIn('Cancelled',out)
+    self.assertTrue(any('MOCK write finished' in f.read_text() and 'Cancelled' in f.read_text() for f in run.glob('log-*.txt')))
  def test_post_requires_completed_flash(self):
     r=self.invoke('check',self.rom,self.sha);self.assertEqual(r.returncode,0,r.stdout)
     run=next((self.p/'state'/'minibanana-toolkit').glob('run-*'))
@@ -390,15 +450,23 @@ class ToolkitTests(unittest.TestCase):
         'ip':'echo "2: usb0 inet 172.16.42.1/24"',
         'stat':'case "$*" in *authorized_keys) echo 0:600;; *) echo 0:700;; esac',
         'sshd':"""[ "$1" != -t ] || exit 0
-printf '%s\\n' "passwordauthentication ${PASSWORD_POLICY:-no}" 'kbdinteractiveauthentication no' 'pubkeyauthentication yes' 'allowusers root' 'disableforwarding yes'
-case "$*" in *addr=172.16.42.2,laddr=172.16.42.1*) echo 'permitrootlogin prohibit-password';; *) echo "permitrootlogin ${OUTSIDE_POLICY:-no}";; esac""",
+[ "${POLICY_READ_FAIL:-0}" = 0 ] || exit 1
+if [ "${POLICY_CAPITALIZED:-0}" = 1 ]; then
+ printf '%s\\n' "PasswordAuthentication ${PASSWORD_POLICY:-no}" 'KbdInteractiveAuthentication no' 'PubkeyAuthentication yes' "AllowUsers ${ALLOW_USER:-root}" 'DisableForwarding yes'
+ case "$*" in *addr=172.16.42.2,laddr=172.16.42.1*) echo "PermitRootLogin ${USB_POLICY:-prohibit-password}";; *) echo "PermitRootLogin ${OUTSIDE_POLICY:-no}";; esac
+else
+ printf '%s\\n' "passwordauthentication ${PASSWORD_POLICY:-no}" 'kbdinteractiveauthentication no' 'pubkeyauthentication yes' "allowusers ${ALLOW_USER:-root}" 'disableforwarding yes'
+ case "$*" in *addr=172.16.42.2,laddr=172.16.42.1*) echo "permitrootlogin ${USB_POLICY:-prohibit-password}";; *) echo "permitrootlogin ${OUTSIDE_POLICY:-no}";; esac
+fi""",
     }
     for name,body in fixtures.items():
         f=self.bin/name;f.write_text('#!/bin/sh\n'+body+'\n');f.chmod(0o755)
     env={**self.env,'SSH_CONNECTION':'172.16.42.2 40000 172.16.42.1 22'}
-    for extra,rc in (({},0),({'PASSWORD_POLICY':'yes'},1),({'OUTSIDE_POLICY':'yes'},1),({'SSH_CONNECTION':'192.168.1.2 40000 192.168.1.1 22'},2)):
-        result=subprocess.run(['sh','-c',script],env={**env,**extra},capture_output=True,text=True)
-        self.assertEqual(result.returncode,rc,result.stdout+result.stderr)
+    for capitalized in ('0','1'):
+        for extra,rc in (({},0),({'PASSWORD_POLICY':'yes'},1),({'OUTSIDE_POLICY':'yes'},1),({'USB_POLICY':'yes'},1),({'ALLOW_USER':'ROOT'},1),({'POLICY_READ_FAIL':'1'},2),({'SSH_CONNECTION':'192.168.1.2 40000 192.168.1.1 22'},2)):
+            with self.subTest(capitalized=capitalized,extra=extra):
+                result=subprocess.run(['sh','-c',script],env={**env,'POLICY_CAPITALIZED':capitalized,**extra},capture_output=True,text=True)
+                self.assertEqual(result.returncode,rc,result.stdout+result.stderr)
  def test_noncompact_partition_tamper(self):
     w=self.p/'parts';w.mkdir()
     from unittest.mock import patch
@@ -410,6 +478,41 @@ case "$*" in *addr=172.16.42.2,laddr=172.16.42.1*) echo 'permitrootlogin prohibi
     baseline=self.p/'baseline'; live=self.p/'live'; baseline.write_text('/etc/ssh/ssh_config\n/usr/local/bin/test\n')
     live.write_text(baseline.read_text());self.assertEqual(pr.inventory(baseline,live),0)
     live.write_text(baseline.read_text()+'/etc/init.d/new\n');self.assertEqual(pr.inventory(baseline,live),2)
+    keys=''.join('/etc/ssh/ssh_host_'+k+'_key'+suffix+'\n' for k in ('ed25519','ecdsa','rsa','mldsa44_ed25519') for suffix in ('','.pub'))
+    live.write_text(baseline.read_text()+keys);self.assertEqual(pr.inventory(baseline,live),0)
+    live.write_text(baseline.read_text()+keys+'/etc/ssh/ssh_host_custom_key\n');self.assertEqual(pr.inventory(baseline,live),2)
+    live.write_text(baseline.read_text()+keys+'/usr/local/ssh_host_ed25519_key\n');self.assertEqual(pr.inventory(baseline,live),2)
+    baseline.write_text(baseline.read_text()+'/etc/ssh/ssh_host_rsa_key\n')
+    live.write_text('/etc/ssh/ssh_config\n/usr/local/bin/test\n'+keys.replace('/etc/ssh/ssh_host_rsa_key\n',''));self.assertEqual(pr.inventory(baseline,live),2)
+ def test_quoted_hash_reports(self):
+    import post_review as pr
+    manifest=self.p/'manifest';report=self.p/'report'
+    paths=['/usr/bin/test','/usr/share/ModemManager/fcc-unlock.available.d/8086:7360','/usr/share/ModemManager/modem-setup.available.d/0000:0000','/usr/share/ModemManager/fcc-unlock.available.d/8086:7560','/usr/share/ModemManager/fcc-unlock.available.d/14c0:4d75',"/usr/share/with 'quote' and space"]
+    manifest.write_text(''.join('0'*64+'  '+p+'\n' for p in paths))
+    lines=[paths[0]]+["'"+p+"'" for p in paths[1:-1]]+['"'+paths[-1]+'"']
+    good=''.join(line+': OK\n' for line in lines)
+    for text,rc in ((good,0),(''.join(p+': OK\n' for p in paths),0), (good+lines[1]+': FAILED\n',1), (good+lines[1]+': FAILED open or read\n',1), (good.replace(lines[1]+': OK\n',''),2), (good.replace(lines[1]+': OK',lines[1]+" '/extra': OK"),2), (good.replace(lines[1]+': OK',lines[1][:-1]+': OK'),2), (good.replace(lines[1]+': OK',lines[2]+': OK'),2)):
+        report.write_text(text);self.assertEqual(pr.hashes(manifest,report),rc,text)
+ def test_live_host_key_classification(self):
+    archive=self.p/'hostkeys.tar'
+    names=['etc/ssh/ssh_host_'+k+'_key' for k in ('ed25519','ecdsa','rsa','mldsa44_ed25519')]
+    def write(entries):
+        with tarfile.open(archive,'w') as t:
+            for name,mode,uid in entries:
+                data=b'synthetic key fixture, not a credential'; info=tarfile.TarInfo(name);info.mode=mode;info.uid=uid;info.gid=0;info.size=len(data);t.addfile(info,io.BytesIO(data))
+    write([(n,0o600,0) for n in names])
+    findings=[];ri.scan_archive(archive,'root',[],{},findings)
+    self.assertEqual(len([f for f in findings if 'bundled private-key' in f]),4)
+    findings=[];ri.scan_archive(archive,'root',[],{},findings,live_startup=set())
+    self.assertEqual(findings,[])
+    findings=[];ri.scan_archive(archive,'root',[],{},findings,live_startup={'/'+names[0]})
+    self.assertEqual(len(findings),1);self.assertIn(names[0],findings[0])
+    write([(names[0],0o644,0),(names[1],0o600,1000),('etc/ssh/ssh_host_custom_key',0o600,0)])
+    findings=[];ri.scan_archive(archive,'root',[],{},findings,live_startup=set())
+    self.assertEqual(len(findings),3);self.assertTrue(all('private-key path' in f for f in findings))
+    baseline=self.p/'baseline';baseline.write_text('/etc/ssh/sshd_config\n')
+    r=subprocess.run([sys.executable,str(BASE/'rom_inspect.py'),'scan-live',str(archive),'--startup-baseline',str(baseline)],capture_output=True,text=True)
+    self.assertEqual(r.returncode,2,r.stdout+r.stderr)
  def test_remote_backing_actual_shell(self):
     # Extract the exact shipped snippet, not a duplicate implementation.
     script=(BASE/'minibanana-toolkit.sh').read_text().split("backing_script(){ cat <<'SH'\n",1)[1].split('\nSH\n',1)[0]

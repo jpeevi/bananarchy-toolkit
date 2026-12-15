@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline image checks. Never mounts an image on the host or executes ROM code."""
-import argparse, hashlib, os, pathlib, re, shutil, stat, struct, subprocess, sys, tarfile, zipfile
+import argparse, hashlib, os, pathlib, re, shutil, signal, stat, struct, subprocess, sys, tarfile, zipfile
+from post_review import HOST_PRIVATE_KEYS
 P=pathlib.Path
 LIMIT=8*1024**3
 SECTOR=512
@@ -14,8 +15,33 @@ def stream_digest(f):
     return h.hexdigest()
 def digest(p):
     with open(p,'rb') as f: return stream_digest(f)
+def run_child(args, *, check=False, stdout=None, stderr=None, text=False, errors=None):
+    # Offline helpers need no controlling terminal. Own their process group so
+    # cancellation also reaches guestfish/ClamAV helper processes.
+    with subprocess.Popen(args, stdout=stdout, stderr=stderr, text=text,
+                          errors=errors, start_new_session=True) as child:
+        try:
+            out, err = child.communicate()
+        except BaseException:
+            previous = {sig: signal.signal(sig, signal.SIG_IGN)
+                        for sig in (signal.SIGINT, signal.SIGTERM)}
+            try:
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try: os.killpg(child.pid, sig)
+                    except ProcessLookupError: break
+                    if sig == signal.SIGTERM:
+                        try: child.wait(timeout=2)
+                        except subprocess.TimeoutExpired: pass
+                child.wait()
+            finally:
+                for sig, handler in previous.items(): signal.signal(sig, handler)
+            raise
+        result = subprocess.CompletedProcess(args, child.returncode, out, err)
+        if check: result.check_returncode()
+        return result
+
 def run(*args):
-    log('+ '+repr(args)); subprocess.run(args,check=True)
+    log('+ '+repr(args)); run_child(args,check=True)
 def copy_n(src,dst,n):
     while n:
         b=src.read(min(n,4*1024**2)); require(b,'Unexpected end of image'); dst.write(b); n-=len(b)
@@ -94,9 +120,9 @@ def compact(img,work,capacity):
     run('guestfish','--ro','--format=raw','-a',str(root),'-m','/dev/sda:/','tar-out','/',str(before))
     original_tree=archive_tree(before); before.unlink()
     def resize(force=False):
-        r=subprocess.run(['e2fsck','-f','-y',str(root)]); require(r.returncode in (0,1),'Pre-resize e2fsck failed')
+        r=run_child(['e2fsck','-f','-y',str(root)]); require(r.returncode in (0,1),'Pre-resize e2fsck failed')
         args=['resize2fs','-p']+(['-f'] if force else [])+[str(root),str(n//bs)]
-        log('+ '+repr(args)); r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors='replace'); log(r.stdout)
+        log('+ '+repr(args)); r=run_child(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors='replace'); log(r.stdout)
         return r
     r=resize()
     if r.returncode and re.search(r'minimum size|smaller than minimum',r.stdout,re.I):
@@ -186,7 +212,7 @@ MINIMAL_FILES={"usr/local/sbin/"+n for n in ("minimal-tui","minimal-console","mi
 
 STARTUP=('etc/init.d/','etc/modprobe.d/','etc/local.d/','usr/local/','etc/ssh/')
 
-def scan_archive(path,kind,manifest,meta,findings):
+def scan_archive(path,kind,manifest,meta,findings, *, live_startup=None):
     seen=set(); count=0; scanned=0; total=0; hashes=0
     with tarfile.open(path,'r:*') as t:
         for m in t:
@@ -197,7 +223,14 @@ def scan_archive(path,kind,manifest,meta,findings):
             require(count<=500000,'Filesystem archive member limit exceeded')
             if m.mode&0o002 and name.startswith(('etc/init.d/','etc/modprobe.d/','etc/cron','usr/local/bin/','usr/local/sbin/')): findings.append(f'REVIEW world-writable startup path: {kind}/{name}')
             if m.mode&0o6000: findings.append(f'REVIEW setuid/setgid: {kind}/{name}')
-            if name.endswith(('/id_rsa','/id_ed25519','/id_ecdsa')) or re.search(r'(^|/)ssh_host_.*_key$',name): findings.append(f'REVIEW bundled private-key path: {kind}/{name}')
+            if name.endswith(('/id_rsa','/id_ed25519','/id_ecdsa')) or re.search(r'(^|/)ssh_host_.*_key$',name):
+                # Only live, newly observed standard paths with restrictive
+                # metadata qualify. Offline bundled keys remain review findings.
+                if (live_startup is not None and '/'+name in HOST_PRIVATE_KEYS
+                        and '/'+name not in live_startup and m.isfile()
+                        and m.uid==0 and m.gid==0 and m.mode==0o600):
+                    log(f'EXPECTED first-boot host key path (origin not attested): /{name}')
+                else: findings.append(f'REVIEW private-key path: {kind}/{name}' if live_startup is not None else f'REVIEW bundled private-key path: {kind}/{name}')
             if name.endswith('/authorized_keys') or name.endswith('/authorized_keys2'):
                 if m.size: findings.append(f'REVIEW preinstalled authorized keys: {kind}/{name}')
             if kind=='root' and name.startswith(STARTUP) and (m.isfile() or m.islnk() or m.issym()):
@@ -272,7 +305,7 @@ def inspect(work, no_clamav=False):
         for name in ('boot','root'):
             archive=work/(name+'.tar')
             log(f'ClamAV scanning {name} archive (up to 600 seconds; 50000 files)')
-            r=subprocess.run(['clamscan','--scan-archive=yes','--alert-exceeds-max=yes',
+            r=run_child(['clamscan','--scan-archive=yes','--alert-exceeds-max=yes',
                               '--max-scantime=600000','--max-files=50000',
                               '--max-scansize=4095M','--max-filesize=2147483647',str(archive)])
             require(r.returncode==0,'ClamAV reported detection, limit or scan error; refusing installation')
@@ -284,11 +317,12 @@ def inspect(work, no_clamav=False):
 
 def main():
     a=argparse.ArgumentParser(); sub=a.add_subparsers(dest='cmd',required=True)
-    l=sub.add_parser('scan-live'); l.add_argument('archive',type=P)
+    l=sub.add_parser('scan-live'); l.add_argument('archive',type=P); l.add_argument('--startup-baseline',type=P)
     q=sub.add_parser('prepare'); q.add_argument('source',type=P); q.add_argument('work',type=P); q.add_argument('capacity',type=int); q.add_argument('sha',nargs='?',default=''); q.add_argument('--no-clamav',action='store_true')
     v=a.parse_args()
     if v.cmd=='scan-live':
-        findings=[]; scan_archive(v.archive,'root',[],{},findings)
+        baseline=set(v.startup_baseline.read_text().splitlines()) if v.startup_baseline is not None else None
+        findings=[]; scan_archive(v.archive,'root',[],{},findings,live_startup=baseline)
         for item in findings: log(item)
         log(f'Live readable-file heuristic findings: {len(findings)} (review, not a malware verdict)')
         sys.exit(2 if findings else 0)
@@ -307,5 +341,9 @@ def main():
     (v.work/'flash-path').write_text(str(image.resolve())+'\n'); (v.work/'flash.sha256').write_text(before+'\n')
     log('Verified flash candidate SHA-256: '+digest(image)); log('Prepared image: '+str(image))
 if __name__=='__main__':
+    def terminate(signum, frame):
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGTERM, terminate)
     try: main()
+    except KeyboardInterrupt: log('Inspection cancelled'); sys.exit(130)
     except (ValueError,OSError,subprocess.CalledProcessError,zipfile.BadZipFile,tarfile.TarError) as e: log('ERROR: '+str(e)); sys.exit(1)

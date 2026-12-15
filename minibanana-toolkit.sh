@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/usr/bin/env -S --default-signal=INT,TERM bash
 # MiniBanana OS Toolkit for Nokia Argon. All destructive commands are allowlisted.
 set -Eeuo pipefail
 umask 077
@@ -18,9 +18,54 @@ say(){ printf '%s\n' "$*"; }
 die(){ say "ERROR: $*" >&2; exit 1; }
 need(){ local c; for c; do command -v "$c" >/dev/null || die "Missing dependency: $c"; done; }
 cmd(){ printf '+ '; printf '%q ' "$@"; printf '\n'; "$@"; }
-ask(){ printf '%s' "$1" >&2; IFS= read -r REPLY </dev/tty || die 'Interactive terminal required'; }
+ask(){ IFS= read -r -p "$1" REPLY </dev/tty || die 'Interactive terminal required'; }
 ask_yes(){ ask "$1 [y/N]: "; [[ $REPLY == y || $REPLY == Y ]]; }
 confirm(){ ask_yes "$1" || die 'Cancelled; no further changes'; }
+# Foreground terminal interrupts reach SSH, timeout and the launcher together.
+critical=0; pending_signal=0; active_pid=
+cancel(){
+ local rc=$1
+ if (( critical )); then
+   pending_signal=$rc
+   say 'Cancellation deferred until the active userdata operation finishes.' >&2
+   return
+ fi
+ trap '' INT TERM
+ if [[ -n $active_pid ]]; then
+   kill -TERM "$active_pid" 2>/dev/null || :
+   wait "$active_pid" 2>/dev/null || :
+ fi
+ say 'Cancelled; no further device changes. Existing logs and receipts retained.' >&2
+ if [[ -n ${RUN:-} && -s $RUN/flashed-serial ]]; then
+   printf 'Resume read-only verification after boot: %q post %q\n' "$SELF" "$RUN" >&2
+ fi
+ exit "$rc"
+}
+trap 'cancel 130' INT
+trap 'cancel 143' TERM
+# Wait asynchronously so a signal addressed to the launcher also cancels the inspector.
+# Bash background jobs otherwise inherit ignored SIGINT; restore normal handling.
+inspect_cmd(){
+ local rc=0
+ printf '+ '; printf '%q ' "$@"; printf '\n'
+ env --default-signal=INT,QUIT "$@" <&0 &
+ active_pid=$!
+ wait "$active_pid" || rc=$?
+ active_pid=
+ if (( rc == 130 || rc == 143 )); then cancel "$rc"; fi
+ return "$rc"
+}
+# A write has no terminal interaction. Isolate it from terminal-generated
+# signals even if fastboot or its runtime changes inherited signal handlers.
+# A synchronous wait lets Bash defer the trap until the command returns.
+protected_cmd(){
+ printf '+ '; printf '%q ' "$@"; printf '\n'
+ env --ignore-signal=INT,TERM setsid --wait "$@" </dev/null
+}
+finish_critical(){
+ critical=0
+ if (( pending_signal )); then cancel "$pending_signal"; fi
+}
 # Never run untrusted-image parsing or SSH with host root privileges.
 [[ $EUID != 0 ]] || die 'Run as your normal laptop user, not sudo/root.'
 usage(){ cat <<'EOF'
@@ -34,7 +79,7 @@ new_run(){ RUN=$(mktemp -d "$STATE/run-$(date +%Y%m%d-%H%M%S)-XXXXXX"); export R
 get_fastboot(){
  need fastboot timeout
  local list
- list=$(timeout 15 fastboot devices) || die 'Fastboot enumeration failed'
+ list=$(timeout --foreground 15 fastboot devices) || die 'Fastboot enumeration failed'
  say "$list" >&2
  mapfile -t DEVICES < <(awk '$2=="fastboot" {print $1}' <<<"$list")
  [[ ${#DEVICES[@]} == 1 ]] || die 'Connect exactly one device in LK2nd Fastboot mode'
@@ -43,7 +88,7 @@ get_fastboot(){
 }
 getvar(){
  local key=$1 out val
- out=$(timeout 15 "${FB[@]}" getvar "$key" 2>&1) || { say "$out" >&2; return 1; }
+ out=$(timeout --foreground 15 "${FB[@]}" getvar "$key" 2>&1) || { say "$out" >&2; return 1; }
  say "$out" >&2
  # Key may itself contain colons; strip exact prefix rather than greedy regex.
  val=$(awk -v k="$key" '{sub(/^\(bootloader\)[[:space:]]*/, ""); if(index($0,k ":")==1){s=substr($0,length(k)+2); sub(/^[[:space:]]*/,"",s); sub(/[[:space:]\r]+$/,"",s); print s; exit}}' <<<"$out")
@@ -90,7 +135,7 @@ prepare(){
  # Fixed private workspace; conservative free space requirement.
  local avail; avail=$(df -PB1 "$RUN" | awk 'NR==2 {print $4}')
  [[ $avail =~ ^[0-9]+$ && $avail -ge 12000000000 ]] || die 'Need at least 12 GB free in the state directory for staging and inspection'
- cmd python3 "$BASE/rom_inspect.py" prepare "$rom" "$RUN" "$cap" "$sha" "${options[@]}"
+ inspect_cmd python3 "$BASE/rom_inspect.py" prepare "$rom" "$RUN" "$cap" "$sha" "${options[@]}"
  IFS= read -r IMAGE < "$RUN/flash-path"; IFS= read -r EXPECTED < "$RUN/flash.sha256"
  [[ $IMAGE == "$RUN/original.img" || $IMAGE == "$RUN/compact.img" ]] || die 'Unexpected prepared image path'
  say "Review findings in $RUN/findings.txt. Heuristics are not a safety guarantee."
@@ -140,10 +185,11 @@ remote_setup(){
  local key=${MINIBANANA_SSH_KEY:-${BANANARCHY_SSH_KEY:-$HOME/.ssh/bananarchy-minimal}}
  ask "SSH identity file [$key]: "; key=${REPLY:-$key}; key=${key/#\~/$HOME}
  [[ -f $key && -r $key ]] || die 'SSH identity file missing or unreadable'
- say 'Verify the phone SSH fingerprint before accepting it. Clean installs generate new host keys.'
+ say 'Verify the phone SSH fingerprint before accepting it (Device status > SSH fingerprint on supported images). Clean installs generate new host keys.'
+ say 'SSH may ask for host-key confirmation or a private-key passphrase. Ctrl+C cancels verification.'
  REMOTE=(ssh -F /dev/null -T -o IdentitiesOnly=yes -i "$key" -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o StrictHostKeyChecking=ask -o GlobalKnownHostsFile=/dev/null -o ForwardAgent=no -o ClearAllForwardings=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o "UserKnownHostsFile=$RUN/known_hosts" -p 22 root@172.16.42.1)
 }
-remote(){ timeout 600 "${REMOTE[@]}" "$@"; }
+remote(){ timeout --foreground --kill-after=5s 600 "${REMOTE[@]}" "$@"; }
 identity_live(){
  local compatible
  compatible=$(remote 'tr "\000" "\n" </proc/device-tree/compatible 2>/dev/null || tr "\000" "\n" </sys/firmware/devicetree/base/compatible 2>/dev/null') || return 1
@@ -297,10 +343,15 @@ set -- $SSH_CONNECTION
 case "$1" in 172.16.42.*) ;; *) exit 2;; esac
 ip -o -4 addr show dev usb0 | grep -Eq ' inet 172[.]16[.]42[.]1/' || exit 2
 sshd -t || exit 2
-usb=$(sshd -T -C user=root,host=usb-client,addr="$1",laddr=172.16.42.1,lport=22) || exit 2
-outside=$(sshd -T -C user=root,host=wlan-client,addr=192.168.1.2,laddr=192.168.1.1,lport=22) || exit 2
-other=$(sshd -T -C user=root,host=other-client,addr=192.168.1.2,laddr=172.16.42.1,lport=22) || exit 2
-localoutside=$(sshd -T -C user=root,host=usb-client,addr="$1",laddr=192.168.1.1,lport=22) || exit 2
+# Newer OpenSSH uses capitalized directive names. Preserve values (notably usernames).
+policy_config(){
+ raw=$(sshd -T -C "$1") || return 2
+ printf '%s\n' "$raw" | LC_ALL=C awk '{sub(/^[^[:space:]]+/,tolower($1)); print}'
+}
+usb=$(policy_config user=root,host=usb-client,addr="$1",laddr=172.16.42.1,lport=22) || exit 2
+outside=$(policy_config user=root,host=wlan-client,addr=192.168.1.2,laddr=192.168.1.1,lport=22) || exit 2
+other=$(policy_config user=root,host=other-client,addr=192.168.1.2,laddr=172.16.42.1,lport=22) || exit 2
+localoutside=$(policy_config user=root,host=usb-client,addr="$1",laddr=192.168.1.1,lport=22) || exit 2
 for cfg in "$usb" "$outside" "$other" "$localoutside"; do
  for rule in 'passwordauthentication no' 'kbdinteractiveauthentication no' 'pubkeyauthentication yes' 'allowusers root' 'disableforwarding yes'; do
   printf '%s\n' "$cfg" | grep -Fxq "$rule" || { echo "FAIL: SSH policy: $rule"; exit 1; }
@@ -362,10 +413,10 @@ post(){
  else say 'INCOMPLETE: privileged hash access or transport unavailable/incomplete'; incomplete=1; fi
  say 'Checking for unexpected startup/security files (readable paths only).'
  if remote 'tar -C / -cf - etc usr/local' > "$RUN/post-config.tar"; then
-   if ! python3 "$BASE/rom_inspect.py" scan-live "$RUN/post-config.tar"; then incomplete=1; fi
+   if ! python3 "$BASE/rom_inspect.py" scan-live "$RUN/post-config.tar" --startup-baseline "$RUN/startup-paths.txt"; then incomplete=1; fi
  else
    say 'Live security archive incomplete (permissions or transport); attempting scan of available entries.'
-   python3 "$BASE/rom_inspect.py" scan-live "$RUN/post-config.tar" || true
+   python3 "$BASE/rom_inspect.py" scan-live "$RUN/post-config.tar" --startup-baseline "$RUN/startup-paths.txt" || true
    incomplete=1
  fi
  rm -f -- "$RUN/post-config.tar"
@@ -413,10 +464,12 @@ install(){
  if ! valid_serial "$serialno"; then serialno=''; say 'Bootloader serialno unavailable; later device binding may be incomplete.'; fi
  verify_image
  printf '%s\n' started > "$RUN/install-started"
- say 'Beginning destructive operation. Do not disconnect.'
- cmd "${FB[@]}" flash userdata "$IMAGE" || die 'Flash failed; remain in Fastboot; do not boot partial image'
+ say 'Beginning destructive operation. Do not disconnect. Ctrl+C is deferred until the write finishes.'
+ critical=1
+ protected_cmd "${FB[@]}" flash userdata "$IMAGE" || die 'Flash failed; remain in Fastboot; do not boot partial image'
  printf '%s\n' "$serialno" > "$RUN/flashed-serialno"
  printf '%s\n' "$SERIAL" > "$RUN/flashed-serial"
+ finish_critical
  cmd "${FB[@]}" reboot || die 'Reboot command failed; flash record retained for repeat post-check'
  say 'Flash acknowledged by Fastboot; not an installation verification.'
  say 'After the phone has booted, press Enter for mandatory post-install checks. If it cannot boot, press Enter to attempt anyway.'
@@ -428,7 +481,9 @@ clean(){
  say 'This erases userdata only. The device may have no bootable OS afterward. Not secure sanitization. No automatic reboot.'
  confirm "Erase userdata on device $SERIAL?"
  identify; [[ $SERIAL == "$saved" ]] || die 'Device changed'
- cmd "${FB[@]}" erase userdata || die 'userdata erase failed'
+ critical=1
+ protected_cmd "${FB[@]}" erase userdata || die 'userdata erase failed'
+ finish_critical
  say 'Userdata erase acknowledged; leave phone in Fastboot to install a ROM.'
 }
 menu(){
@@ -471,7 +526,7 @@ EOF
 main(){
  local action=${1:-menu}; shift || true
  case "$action" in menu) menu; return;; -h|--help|help) usage; return;; esac
- need python3 timeout sha256sum
+ need python3 timeout sha256sum setsid
  if [[ $action == prepare || $action == install || $action == clean || $action == reboot || $action == ssh-fastboot || $action == post ]]; then
    need flock; exec 9>"$STATE/device.lock"; flock -n 9 || die 'Another device operation is running'
  fi
@@ -480,13 +535,15 @@ main(){
  else new_run; fi
  local logfile; logfile=$(mktemp "$RUN/log-XXXXXX.txt"); printf '%s\n' "$logfile" > "$STATE/latest-log"
  exec 3>&1 4>&2
- exec > >(tee -a "$logfile") 2>&1
+ # The logger must outlive terminal interrupts and must not own the device lock.
+ # Do not depend on a shell subshell's inherited trap disposition.
+ exec > >(exec 9>&-; exec env --ignore-signal=INT,TERM setsid --wait tee -i -p -a "$logfile") 2>&1
  log_pid=$!
  # Flush the log before exiting, including errors and final verdicts.
  trap 'rc=$?; trap - EXIT; exec 1>&3 2>&4 3>&- 4>&-; wait "$log_pid" || :; exit "$rc"' EXIT
  say "Verbose log: $logfile"
  case "$action" in
- detect) need fastboot; local listing; listing=$(timeout 15 fastboot devices) || die 'Fastboot enumeration failed'; if grep -q fastboot <<<"$listing"; then identify; else say 'No Fastboot device detected.'; fi;;
+ detect) need fastboot; local listing; listing=$(timeout --foreground 15 fastboot devices) || die 'Fastboot enumeration failed'; if grep -q fastboot <<<"$listing"; then identify; else say 'No Fastboot device detected.'; fi;;
  check) [[ $# -ge 1 && $# -le 2 ]] || die 'Supply ROM [SHA256]'; prepare "$1" "${2:-}" 0 yes;;
  prepare) local skip=no; if [[ ${1:-} == --no-clamav ]]; then skip=yes; shift; fi
           [[ $# -ge 1 && $# -le 2 && $1 != --* ]] || die 'Supply [--no-clamav] ROM [SHA256]'; identify; prepare "$1" "${2:-}" "$CAP" "$skip"; record_preparation "${2:-}";;
