@@ -1,3 +1,16 @@
+MiniBanana OS Toolkit — OS identity compatibility update, 2026-12-15
+
+Current compatibility update:
+- Executed ./run-tests.sh as unprivileged oai with system Python 3.13.5 and PATH=/usr/bin:/bin.
+- Shell syntax and Python compilation passed.
+- 62 tests discovered; 61 passed, 1 skipped, 0 failures/errors (68.072 seconds).
+- Real filesystem integration skipped because the required real e2fsprogs/libguestfs tools are unavailable here.
+- New test covers the renamed image/hostname, rejection of ambiguous ZIPs and rejection of unknown hostnames; legacy ZIP/profile, state/receipt and SSH key tests also passed.
+- The preceding renamed toolkit was independently tested by the user on Ubuntu: 61/61 passed, including real filesystem integration, before this compatibility update (commit b5a6e8a).
+- No actual phone operations, full ARM image build or new real-filesystem integration test performed here. Repeat the full toolkit suite and OS build on Ubuntu.
+
+Historical verification follows:
+
 MiniBanana OS Toolkit — rebrand verification, 2026-12-15
 
 Current release (renamed toolkit):

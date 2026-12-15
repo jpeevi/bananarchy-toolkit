@@ -2,7 +2,7 @@
 
 *Minimal Linux. Classic phone experience.*
 
-Laptop-side ROM installer, verifier and diagnostics toolkit for **MiniBanana OS**, currently using the experimental Bananarchy Minimal image on the Nokia 8110 4G (`nokia-argon`) with LK2nd already installed. Based on the original Bananarchy ROM Toolkit v1.3. This version is intentionally not for the full Bananarchy desktop ROM or KaiOS.
+Laptop-side ROM installer, verifier and diagnostics toolkit for **MiniBanana OS**, formerly Bananarchy Minimal, an experimental image on the Nokia 8110 4G (`nokia-argon`) with LK2nd already installed. Based on the original Bananarchy ROM Toolkit v1.3. This version is intentionally not for the full Bananarchy desktop ROM or KaiOS.
 
 ## Setup (Ubuntu/Debian)
 
@@ -35,13 +35,13 @@ Run the toolkit and tests in the same shell. Refresh the private copy and variab
 
 ## Installation
 
-Build the Minimal image with the public key corresponding to `~/.ssh/bananarchy-minimal`, using the Minimal project's existing `rebuild-minimal.sh` workflow. Use `bananarchy-minimal-nokia-argon.img` or a ZIP containing exactly one file of that name. The separate `boot-bananarchy-minimal-nokia-argon.img` is **not** the userdata image.
+Build the Minimal image with the public key corresponding to `~/.ssh/bananarchy-minimal`, using `rebuild-minibanana.sh` (the legacy launcher still works). Use `minibanana-os-nokia-argon.img` or a ZIP containing exactly one supported userdata image. The legacy `bananarchy-minimal-nokia-argon.img` and hostname remain supported. Neither diagnostic `boot-*.img` is a userdata image.
 
 Connect exactly one Argon in LK2nd Fastboot mode, then choose Detect, Prepare and Install in the menu, or use:
 
 ```sh
 ./minibanana-toolkit.sh detect
-./minibanana-toolkit.sh prepare /path/to/bananarchy-minimal-nokia-argon.img
+./minibanana-toolkit.sh prepare /path/to/minibanana-os-nokia-argon.img
 ./minibanana-toolkit.sh install /path/to/completed/run-directory
 ```
 

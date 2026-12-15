@@ -26,7 +26,7 @@ confirm(){ ask_yes "$1" || die 'Cancelled; no further changes'; }
 usage(){ cat <<'EOF'
 Usage: ./minibanana-toolkit.sh [menu|detect|check ROM [SHA256]|prepare [--no-clamav] ROM [SHA256]|install RUN_DIRECTORY|clean|post RUN_DIRECTORY|modem|health|ux|ssh_policy|reboot|ssh-fastboot]
 Default: interactive menu, verbose logging. Use a trusted publisher checksum when available.
-Supported: Nokia 8110 4G (Argon), MiniBanana-compatible Bananarchy Minimal MBR images, installed LK2nd.
+Supported: Nokia 8110 4G (Argon), MiniBanana OS and legacy Bananarchy Minimal MBR images, installed LK2nd.
 EOF
 }
 new_run(){ RUN=$(mktemp -d "$STATE/run-$(date +%Y%m%d-%H%M%S)-XXXXXX"); export RUN; say "Run directory: $RUN"; }

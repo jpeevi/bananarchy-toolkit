@@ -364,6 +364,19 @@ class ToolkitTests(unittest.TestCase):
     r=self.invoke('check',z,ri.digest(z));self.assertEqual(r.returncode,0,r.stdout)
     tar(self.p/'root.tar',{'etc/os-release':b'ID=postmarketos\nVERSION_ID=v26.06\n','usr/bin/busybox':b'not minimal'})
     r=self.invoke('check',self.rom,self.sha);self.assertEqual(r.returncode,1,r.stdout);self.assertIn('Missing Bananarchy Minimal',r.stdout)
+ def test_minibanana_image_compatibility(self):
+    elf=bytearray(32);elf[:6]=b'\x7fELF\x01\x01';struct.pack_into('<H',elf,18,40)
+    files={'etc/os-release':b'ID=alpine\nVERSION_ID=3.24.0\nNAME="MiniBanana OS"\nPRETTY_NAME="MiniBanana OS"\n','etc/hostname':b'minibanana\n','usr/bin/busybox':bytes(elf),**{n:bytes(elf) for n in ri.MINIMAL_FILES}}
+    tar(self.p/'root.tar',files)
+    z=self.p/'new.zip'
+    with zipfile.ZipFile(z,'w') as f:
+        f.write(self.rom,'images/minibanana-os-nokia-argon.img')
+        f.writestr('boot-minibanana-os-nokia-argon.img',b'diagnostic only')
+    r=self.invoke('check',z,ri.digest(z));self.assertEqual(r.returncode,0,r.stdout)
+    with zipfile.ZipFile(z,'a') as f:f.write(self.rom,'bananarchy-minimal-nokia-argon.img')
+    r=self.invoke('check',z,ri.digest(z));self.assertEqual(r.returncode,1,r.stdout);self.assertIn('exactly one supported',r.stdout)
+    files['etc/hostname']=b'not-minibanana\n';tar(self.p/'root.tar',files)
+    r=self.invoke('check',self.rom,self.sha);self.assertEqual(r.returncode,1,r.stdout);self.assertIn('Missing Bananarchy Minimal',r.stdout)
  def test_ssh_fastboot_confirmation(self):
     prompts=[('SSH identity file',''),('Reboot connected Minimal phone to Fastboot?','')]
     rc,out=self.interactive(['ssh-fastboot'],prompts);self.assertEqual(rc,1,out);self.assertNotIn('/usr/local/sbin/minimal-reboot fastboot',self.commands())
