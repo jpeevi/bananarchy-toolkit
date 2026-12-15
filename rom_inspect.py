@@ -36,8 +36,8 @@ def stage(src,out,expected):
                 require(i.filename not in names,'Duplicate ZIP entry'); names.add(i.filename)
                 require(not stat.S_ISLNK(mode) and not (i.flag_bits&1),'Symlink or encrypted ZIP entry')
                 log(f'ZIP: {i.filename!r} ({i.file_size} bytes)')
-                if p.name=='bananarchy-nokia-argon.img' and not i.is_dir(): matches.append(i)
-            require(len(matches)==1,'Expected exactly one bananarchy-nokia-argon.img')
+                if p.name=='bananarchy-minimal-nokia-argon.img' and not i.is_dir(): matches.append(i)
+            require(len(matches)==1,'Expected exactly one bananarchy-minimal-nokia-argon.img')
             require(z.testzip() is None,'ZIP CRC failure')
             with z.open(matches[0]) as a, out.open('xb') as b: copy_n(a,b,matches[0].file_size)
     else:
@@ -180,7 +180,9 @@ PATTERNS={
  'world writable sensitive file':rb'\bchmod\s+(?:0?777|a\+w)\s+[^\n]*(?:/etc/(?:shadow|sudoers)|/root/\.ssh)',
  'encoded shell execution':rb'base64\s+(?:-d|--decode)[^\n]{0,120}\|\s*(?:/bin/)?(?:ba)?sh\b',
 }
-IMMUTABLE=('usr/','bin/','sbin/','lib/','lib64/','etc/init.d/','etc/modprobe.d/','etc/NetworkManager/dispatcher.d/','etc/cron','etc/local.d/','etc/ssh/','etc/sudoers','etc/doas.conf','etc/os-release','etc/ld.so.preload','etc/profile','etc/udev/rules.d/','etc/pam.d/','etc/rc.local','etc/periodic/')
+IMMUTABLE=('usr/','bin/','sbin/','lib/','lib64/','etc/init.d/','etc/modprobe.d/','etc/NetworkManager/dispatcher.d/','etc/cron','etc/local.d/','etc/ssh/','etc/sudoers','etc/doas.conf','etc/os-release','etc/hostname','root/.ssh/authorized_keys','etc/ld.so.preload','etc/profile','etc/udev/rules.d/','etc/pam.d/','etc/rc.local','etc/periodic/')
+
+MINIMAL_FILES={"usr/local/sbin/"+n for n in ("minimal-tui","minimal-console","minimal-keypad","minimal-modem","minimal-sharing","minimal-reboot")}
 
 STARTUP=('etc/init.d/','etc/modprobe.d/','etc/local.d/','usr/local/','etc/ssh/')
 
@@ -226,7 +228,8 @@ def scan_archive(path,kind,manifest,meta,findings):
                     tail=b[-1024:]
             if text_candidate: scanned+=1
             for title in sorted(hit): findings.append(f'REVIEW {title}: {kind}/{name}')
-            if kind=='root' and name in ('etc/os-release','usr/lib/os-release'): meta[name]=head.decode('utf-8','replace')
+            if kind=='root' and name in ('etc/os-release','usr/lib/os-release','etc/hostname'): meta[name]=head.decode('utf-8','replace')
+            if kind=='root' and name in MINIMAL_FILES and m.mode&0o111 and m.size: meta.setdefault('minimal_files',set()).add(name)
             if kind=='root' and arm and name.startswith(('bin/','usr/bin/','sbin/','usr/sbin/','lib/','usr/lib/')): meta['arm_elf']=True
             if kind=='boot' and pathlib.PurePosixPath(name).name=='qcom-msm8905-nokia-argon.dtb':
                 # DTB binary must have FDT magic and target compatible string.
@@ -247,7 +250,8 @@ def inspect(work, no_clamav=False):
         run('guestfish','--ro','--format=raw','-a',str(work/(name+'.fs')),'-m','/dev/sda:/','tar-out','/',str(archive))
         scan_archive(archive,name,manifest,meta,findings)
     release=meta.get('etc/os-release') or meta.get('usr/lib/os-release','')
-    require(re.search(r'^ID=["\']?bananarchy["\']?\s*$',release,re.M|re.I),'ROM is not identified as Bananarchy')
+    require(re.search(r'^ID=["\']?(?:bananarchy|postmarketos|alpine)["\']?\s*$',release,re.M|re.I),'Unsupported base OS release')
+    require(meta.get('etc/hostname','').strip()=='bananarchy-minimal' and meta.get('minimal_files',set())==MINIMAL_FILES,'Missing Bananarchy Minimal identity or executable components')
     version=re.search(r'^VERSION_ID=["\']?([A-Za-z0-9._-]+)["\']?\s*$',release,re.M)
     require(version,'Missing safe VERSION_ID'); require(meta.get('arm_elf'),'No ARM32 ELF found')
     require(meta.get('argon_dtb') and 'qcom-msm8905-nokia-argon.dtb' in meta.get('extlinux',''),'Argon DTB/boot configuration mismatch')

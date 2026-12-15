@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """Evaluate startup inventory and hash output; no remote execution."""
-import argparse, re, sys
+import argparse, sys
 from pathlib import Path
 
 
-def inventory(baseline, live, hardened=False):
+def inventory(baseline, live):
     expected=set(baseline.read_text().splitlines())
     actual=set(live.read_text().splitlines())
     if not actual or any(not x.startswith('/') for x in actual):
         print('INCOMPLETE: invalid or empty live startup inventory'); return 2
-    # Only after fresh verification of the committed hardening stage. Original
-    # manifest is never changed; all other additions/removals remain visible.
-    allowed={'/etc/init.d/bananarchy-usb-ssh-guard', '/etc/ssh/sshd_config.d/00-bananarchy-usb-only.conf'} if hardened else set()
-    for path in sorted((actual-expected)&allowed): print('EXPECTED verified hardening addition:',repr(path))
+    # Fresh installations generate host keys; never excuse missing or modified baseline files.
+    allowed={'/etc/ssh/ssh_host_ed25519_key','/etc/ssh/ssh_host_ed25519_key.pub'}
+    for path in sorted((actual-expected)&allowed): print('EXPECTED generated host key path:',repr(path))
     new=sorted(actual-expected-allowed); missing=sorted(expected-actual)
     for x in new: print('REVIEW new startup/config path:',repr(x))
     for x in missing: print('REVIEW missing startup/config path:',repr(x))
@@ -35,8 +34,8 @@ def hashes(manifest, report):
 
 
 def main():
-    p=argparse.ArgumentParser(); p.add_argument('mode',choices=['inventory','inventory-hardened','hashes']); p.add_argument('baseline',type=Path); p.add_argument('live',type=Path); a=p.parse_args()
-    return hashes(a.baseline,a.live) if a.mode=='hashes' else inventory(a.baseline,a.live,a.mode=='inventory-hardened')
+    p=argparse.ArgumentParser(); p.add_argument('mode',choices=['inventory','hashes']); p.add_argument('baseline',type=Path); p.add_argument('live',type=Path); a=p.parse_args()
+    return hashes(a.baseline,a.live) if a.mode=='hashes' else inventory(a.baseline,a.live)
 
 if __name__=='__main__':
     try: sys.exit(main())

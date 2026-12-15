@@ -1,87 +1,89 @@
-# Bananarchy ROM Toolkit 1.3 (Nokia Argon)
+# MiniBanana OS Toolkit
 
-Linux laptop only. Verbose by default. Supports the **Nokia 8110 4G (nokia-argon)** with LK2nd already installed, using a Bananarchy raw MBR image in a ZIP or `.img`. It is not a universal Android flasher. ADB is an optional transport for supported running systems; flashing is through Fastboot. Existing Bananarchy normally uses USB SSH. Nothing on the phone is changed merely by checking an image.
+*Minimal Linux. Classic phone experience.*
 
-## Install dependencies (Ubuntu/Debian)
+Laptop-side ROM installer, verifier and diagnostics toolkit for **MiniBanana OS**, currently using the experimental Bananarchy Minimal image on the Nokia 8110 4G (`nokia-argon`) with LK2nd already installed. Based on the original Bananarchy ROM Toolkit v1.3. This version is intentionally not for the full Bananarchy desktop ROM or KaiOS.
 
-```bash
-sudo apt update
-sudo apt install fastboot adb e2fsprogs libguestfs-tools python3 util-linux coreutils openssh-client xclip mawk
-```
+## Setup (Ubuntu/Debian)
 
-Python 3.10+ and Bash 4+ required. `guestfish` must work as your **ordinary laptop user** (check `guestfish --version` and `libguestfs-test-tool`); installing a usable host kernel/appliance or adjusting distro-specific libguestfs permissions may be required. Optional antivirus: `sudo apt install clamav` and update its signature database using your distribution's normal procedure. ClamAV runs only during `prepare`, by default when installed. Any scanner failure/detection/limit refusal blocks that preparation. An explicitly skipped or unavailable scan is recorded as NOT SCANNED, never clean. No automatic software or ROM downloads. Use trusted downloads and publisher-provided SHA-256 values from an independently trusted channel, not a checksum bundled only in the same untrusted ZIP.
-
-## Run
-
-Extract the ZIP, then from its top-level folder:
-
-```bash
-chmod +x bananarchy-toolkit.sh
-./bananarchy-toolkit.sh
-```
-
-All menu actions are verbose. Example direct commands (paths may contain spaces):
-
-```bash
-./bananarchy-toolkit.sh detect
-./bananarchy-toolkit.sh check ~/Downloads/bananarchy-nokia-argon-a1205-airtrain.zip
-./bananarchy-toolkit.sh prepare ~/Downloads/bananarchy-nokia-argon-a1205-airtrain.zip
-./bananarchy-toolkit.sh install /path/to/completed/run-directory
-```
-
-### Prepare once, install separately
-
-`prepare` prints the exact run directory and installation command when all requested checks finish. Use that directory as the sole argument to `install`; it does not accept a ROM ZIP or raw IMG anymore. The explicit `prepare --no-clamav ROM [SHA256]` option skips antivirus only. Filesystem, compatibility, static security checks and image verification remain mandatory. If ClamAV is absent, preparation retains the previous optional-scanner behavior and records `unavailable`. Do not skip scanning to dismiss a known detection or install an untrusted ROM; investigate the detection or obtain a trusted release first.
-
-The preparation record includes the candidate path and SHA-256, manifest, version, inventory, findings, publisher checksum evidence, ClamAV status and Fastboot transport serial and partition capacities. Installation verifies these records, reidentifies the connected device, and rehashes the image immediately before erasing userdata. Local hashes protect against accidental changes, not a malicious user or compromised laptop; they are not publisher attestation. Failed, interrupted, legacy and check-only runs have no completed preparation record and are rejected. An unscanned preparation is explicitly marked NOT SCANNED and requires separate affirmative consent in addition to existing confirmations. A run can be used for only one destructive installation attempt; after a failed write, use a new preparation rather than reusing stale flash/hardening evidence. Repeat `post` remains available after acknowledged writes.
-
-ADB enumeration can start an ADB server if one is not running. The toolkit captures its stdout and stderr in separate private regular files inside the run directory and replays them into the verbose log, without handing the daemon the saved output pipes or device lock. Existing ADB servers are left running; no automatic `adb kill-server` is performed. ADB enumeration failure is reported but does not prevent independent Fastboot detection. If ADB fails during a later live session, restart it separately and repeat the read-only checks; an unexpected daemon restart during a live command has not been tested on hardware.
-
-You may append the independently trusted 64-character SHA-256 to `check` or `prepare`. Installation reuses the publisher checksum evidence from preparation. Without one, the toolkit reports authenticity **unverified** and requires separate affirmative consent before installation. Do not proceed with a ROM of unknown origin. A matching hash authenticates the file only to the extent that the source of that hash is authentic; there is no built-in publisher signature trust store.
-
-Host confirmation prompts use `[y/N]`: only `y` or `Y` authorizes the stated action. Enter, `n`, `N` or any other response cancels that action (declining hardening skips the optional stage). Device serials remain visible in destructive prompts and identity checks remain mandatory. The optional scan choice still defaults to scanning (`[Y/n]`), and the post-boot Enter prompt is not an authorization. Local phone recovery retains its separate `RESTORE-ORIGINAL-SSH` safeguard.
-
-### Recommended first use
-
-1. Remove SIM and microSD while the phone is powered off. Back up personal files separately. Ensure the battery is charged and the USB cable reliable. Enter the visible LK2nd Fastboot menu (Argon: D-pad Down while powering on, or the OS's Reboot to loader menu).
-2. Run option 1. It must positively identify the phone and LK2nd, not merely report a generic chipset. The expected system partition is 800 MiB and userdata is approximately 1.4 GB (decimal). If identification fails, do not bypass it; inspect the printed `getvar` output. Only exact known Argon identifiers are allowed; some LK2nd variants may not expose them.
-3. Option 2 checks the ROM without a device or ClamAV; it cannot authorize installation. Option 3 checks actual device capacity, prepares a compact copy if needed, and offers a ClamAV scan (default yes). Review the report. Option 5 accepts the completed preparation run directory, revalidates the recorded checksums and target identity/capacity without repeating compaction or antivirus scanning, requests explicit confirmations, then erases **userdata**, flashes the prepared raw image to **userdata**, erases **system**, and reboots. No bootloader image from the ZIP is flashed. `fastboot erase userdata` is an additional clean-install operation; the previously supplied Bananarchy Method B guide documents flashing userdata, erasing system, and rebooting. Erasing user data is irreversible and not secure sanitization. Do not disconnect during writes.
-4. After boot, press Enter and choose SSH (default user@172.16.42.1 port 22; port 2222 may be supported) or authorized USB ADB. Verify the device SSH fingerprint from a trusted local display/console before accepting it. The toolkit uses a private per-run SSH known_hosts file rather than removing your laptop's old known_hosts entry. It does not disable SSH checking. The mandatory post-check will be attempted after a successful flash and erase sequence, even if the phone fails to boot. The toolkit records both the Fastboot transport serial and the optional `fastboot getvar serialno` before reboot. In either live transport it compares the bootloader `serialno` with labelled device-tree, `androidboot.serialno`, or `ro.boot.serialno` evidence. Exact agreement with at least one valid source and no conflicting source is required for a scoped binding; the ADB transport identifier alone is not used. Missing, conflicting or differently represented serials (including legacy v1.1 run records without `serialno`) leave binding unproven. Read-only checks continue against the connected Argon, and their results cannot establish a failure of the flashed device while binding is unproven. The final verdict is INCOMPLETE in that case, even if connected-device diagnostics show failures. No manual override or normalization is provided. These cross-transport serial sources are not yet verified on real Argon hardware. Do not reuse old local patches automatically; this is a clean installation.
-5. Option 6 repeats post-verification using the printed run directory. Option 7 checks modem/SIM and option 8 checks system health; they require the live Argon identity. Privileged hash, startup inventory, and kernel checks require root on the phone or already-authorized noninteractive sudo (`sudo -n`). If access is denied, checks are reported incomplete rather than prompting through a manifest stream. Do not weaken your sudo policy to obtain a passing result. Direct QMI commands are additional diagnostics and may be unavailable. SIM registration and call reliability still require testing with a SIM and actual coverage.
-
-### Post-install USB-only SSH hardening (v1.3)
-
-After baseline read-only post-checks, the installer offers the security stage by default. This is a separate, explicit `[y/N]` confirmation, not a ROM rewrite. Keep Wi-Fi and cellular networking off from first boot until the policy is verified; remove the SIM before installation. A post-install patch cannot protect the interval before it is applied. Do not proceed with an untrusted ROM just because hardening is offered.
-
-- Hardening requires an exact flashed/live boot serial match, verified internal userdata backing, no confirmed baseline mismatch, and a fresh SSH connection as `user@172.16.42.1` on port 22 from `172.16.42.2`. It refuses ADB, port 2222, missing evidence or a different USB interface/address/route. A missing `fastboot getvar serialno` or incompatible live identity evidence means hardening is not attempted; no override is supplied. Manual Fastboot installation does not create the completed toolkit flash record; the existing post workflow will refuse to harden that installation. Do not fabricate a record. Incomplete original hash evidence is reported as such and is not attestation.
-- The phone must have `ip`, `nft` with working kernel nftables support, the active `/usr/sbin/sshd` or `/usr/sbin/sshd.pam`, `ssh-keygen`, `rc-service`, `rc-update`, `ss`, `flock`, `nohup`, `setsid`, `cmp`, `mktemp`, `sha256sum`, `awk`, `grep`, `passwd`, `readlink`, `stat`, `sort`, `head` and the expected OpenRC/SSH layout. No automatic package installs, firewall flush or factory partition writes. Unsupported layouts, missing tools and an existing unmanaged policy cause refusal. These dependencies have not been verified on the physical a1205 phone.
-- On the identified phone, the script removes only the observed third-party ED25519 fingerprint `SHA256:eVy/VhaTIcVRXWqCYFOSsXfBOBC+RW+WNafJfw/OZng` from `/etc/skel/.ssh/authorized_keys`, `/root/.ssh/authorized_keys` and `/home/user/.ssh/authorized_keys`. Other keys are preserved; this is not a scan for every possible unauthorized key. The OpenSSH drop-in binds IPv4 port 22 to `172.16.42.1`, disables root login and forwarding, retains normal user authentication, and disables the diagnostic service (port 2222). A dedicated nftables table drops SSH on all non-USB interfaces, IPv6 port 22, non-USB destination addresses and port 2222. An OpenRC guard is required before the normal sshd service. It does not change Wi-Fi/mobile data settings or unrelated firewall rules.
-- The phone-side `security-hardening.sh` is transported through the authenticated USB SSH session, not run on the laptop. A root-only backup at `/root/bananarchy-usb-ssh-backup` holds original files and a detached five-minute rollback watchdog. The script identifies and validates the actual listening SSH binary (including PAM-enabled builds), checks diagnostic listener ownership and configuration before stopping it, preserves original file permissions and ownership in its backup, applies the dedicated rules, and reloads the verified normal SSH master. A new USB session is required to commit the policy and change the default `user` password. Choose a unique new password; the tool checks that the password record changed but cannot prove uniqueness. Sudo/password prompts and their output use the real terminal, not the verbose log or clipboard. A third fresh session rechecks the policy. Normal USB access still depends on the device's actual gadget startup behavior. Do not reboot or unplug during the transaction.
-- A failed apply attempts rollback; a disconnected pending transaction should roll back when the watchdog obtains the lock. A failed commit may leave a pending transaction. The watchdog is not reboot-persistent, and rollback does not restore any changed password. If the watchdog fails or a committed policy needs recovery, use the phone's local console as root, inspect `/root/bananarchy-usb-ssh-backup/state` and `watchdog.log`, and invoke `sh /root/bananarchy-usb-ssh-backup/runner rollback-local RESTORE-ORIGINAL-SSH` only with Wi-Fi and mobile data off. This restores the original SSH exposure, not security. The backup is intentionally retained. A completed rollback or aborted-before-changes backup may be archived for a later attempt only if the old watchdog is no longer active; pending or committed backups are not overwritten. If no local console is available, use LK2nd and a trusted clean ROM to recover. Do not blindly rerun the apply stage after a failed transaction.
-- A completed stage records `security-hardening.status` in the installation run directory, and repeat `post` uses fresh SSH verification rather than reapplying the change. The original manifest stays unchanged; only two verified managed startup additions are recognized as intentional inventory differences. Device-side managed file hashes, rules, effective SSH settings, listeners and known-key absence are checked. Boot-generated SSH files may still appear in review. Hardware reboot persistence and actual connection attempts from Wi-Fi/mobile networks remain unverified. A successful live policy check does not establish that the ROM is safe. The initial privileged hashes still require noninteractive sudo; hardening itself may prompt privately.
-
-The reconciled phone-side script retains the newer Wi-Fi (including hidden SSIDs), timezone and modem network-mode functions from the supplied backup. The current host workflow exposes only `apply`, `commit` and `verify`; these additional functions are not available through the current host menus and have not been integration-tested in this revision.
-
-Option 4 is **standalone destructive cleaning**, erasing userdata and system only. It intentionally does not reboot; there may be no bootable OS until a new ROM is flashed. It does not need a ROM and cannot perform post-ROM checks by itself. Normally prefer option 5 rather than option 4 followed by option 5. Option 10 can reboot a compatible, authorized USB ADB device into the bootloader; then verify LK2nd Fastboot mode physically and use option 5. No raw ADB `dd`, arbitrary partition names, EDL, bootloader unlocking, Android sideload, or factory/calibration writes. If an erase or flash fails, the script stops and does not reboot a partially installed system. Remain in LK2nd Fastboot; inspect the log, fix the connection or image problem, and prepare a fresh trusted compatible ROM with option 3, then repeat option 5 with its new run directory. Do not attempt writes to factory partitions. If reboot fails after all writes were acknowledged, the completed flash record remains available for option 6 once the phone boots.
-
-## What is verified
-
-- **Before install:** ZIP path/duplicate/symlink/encryption/CRC checks, SHA-256, strict two-partition sector-aligned MBR, ext filesystem labels/sizes and `e2fsck -fn` for both partitions, Argon DTB/boot config evidence, ARM32 ELF evidence and Bananarchy release metadata. This is compatibility evidence, not cryptographic attestation. Filesystems are read through a read-only libguestfs appliance instead of being mounted on the host. ROM scripts are not run during inspection. Host parsing tools still have their own security risk; keep them updated.
-- **Resize:** never modifies your input. Splits the MBR image into private working files, keeps the boot region unchanged, and attempts offline root shrink when needed. If resize2fs refuses solely on its conservative minimum estimate, it may retry with `-f` on a fresh disposable copy; the final resize attempt must succeed before a flash is possible, and the resized result must pass read-only fsck and a before/after tree comparison of file contents, ownership, modes and link targets. No guarantee of support for unusual future layouts; ACLs/xattrs are not compared. Both rebuilt and untouched image partition bytes are checked against the inspected copies before and after inspection; the entire candidate hash is also checked for changes during inspection and immediately before flashing. A shrink failure stops installation. The target gets 32 MiB of image-size margin; no eMMC repartitioning.
-- **Security:** static patterns for suspicious shell behavior and credential-transfer commands, preinstalled authorized/private-key paths, setuid/setgid and world-writable startup paths. Findings are leads, not proof of malicious intent. ClamAV during preparation checks boot and root archives with a 600-second engine scan-time limit, up to 50,000 files per archive, a 4,095 MiB aggregate scan-size limit and a 2,147,483,647-byte individual file-size limit (ClamAV cannot scan larger individual files). Archive scanning and limit alerts remain enabled; any nonzero scanner exit blocks preparation and prevents that run from being installed. Large archives may still exceed these limits, and scanning can take several minutes. There is no guarantee against obfuscation, custom malware, firmware blobs, unknown signatures or scanner limits. Read the report even when no detections occur. No automated external upload of ROM contents.
-- **After install:** requires a completed flash record and confirmed live Argon identity; an unproven serial binding does not prevent read-only diagnostics. The toolkit compares Bananarchy version and ARM architecture, root/boot backing device where recognizable, live mounts and storage, hashes of regular files from `/usr`, `/bin`, `/sbin`, `/lib` and selected startup/config paths plus boot files, new/missing startup paths compared with an offline inventory (including links), and a second heuristic scan of readable `/etc` and `/usr/local` files, evaluated service and kernel error patterns, modem state, SIM object access, registration state and modem remoteproc state. A failed modem or crashed remoteproc, selected kernel faults, or crashed services produce FAILED; missing SIM, idle/unregistered network and missing evidence produce INCOMPLETE. Hardlink contents and symlink targets on the live device are not fully covered. Confirmed mismatched or unreadable listed regular files produce FAILED; lack of privileged access or missing results produce INCOMPLETE; first-boot generated configuration can cause expected differences. Inspect them manually, rather than treating all changes as malicious. No online `fsck` of the mounted root, no guaranteed Fastboot raw readback, no independent remote attestation, no independent proof of cellular registration, no full post-boot disk malware scan. Therefore even a successful scoped comparison ends **VERIFICATION INCOMPLETE** (exit 2); version/hash/architecture mismatches and confirmed device-health failures are **FAILED** (exit 1) only when the scoped serial binding is established; otherwise they are connected-device findings and the install verdict stays INCOMPLETE. Acknowledged Fastboot writes are not proof of a successful boot. Device-supplied checks can be falsified by malicious OS code.
-
-## Files and logs
-
-Private state under `~/.local/state/bananarchy-toolkit/` (or `$XDG_STATE_HOME/bananarchy-toolkit`) contains run logs, original staged copies, split files, compact images if required, manifest, findings and SSH known_hosts for that run. Successful pre-checks remove temporary tar archives. Failed inspections can leave private scratch files; remove entire completed run directories manually once no longer needed, retaining the manifest if you need repeat checks. Preparation requires at least 12 GB free to start, and sufficient additional disk space proportional to image size. Menu option 11 copies the most recent log using `xclip`. Review logs before sharing; they may contain identifying device details despite modem field redaction. No secrets are deliberately collected or printed by the security scan. Do not run multiple copies against the same device; preparation and device write operations use an advisory host lock.
-
-## Verification of toolkit itself
-
-See `TEST-RESULTS.txt`. Run the verbose local test runner as an ordinary laptop user (no `sudo`):
-
-```bash
-chmod +x run-tests.sh
+```sh
+sudo apt install fastboot openssh-client python3 e2fsprogs libguestfs-tools util-linux coreutils xclip
+chmod +x minibanana-toolkit.sh bananarchy-toolkit.sh run-tests.sh
 ./run-tests.sh
+./minibanana-toolkit.sh
 ```
 
-The runner checks both Bash scripts and the phone-side POSIX security script, compiles Python source without writing bytecode, reports real-filesystem dependency availability, runs the full suite and saves output under `~/.local/state/bananarchy-toolkit/test-logs/` (or `$XDG_STATE_HOME/bananarchy-toolkit/test-logs/`). It returns a nonzero status on test or logging failure. A zero exit status may include explicitly skipped tests; inspect the summary. No physical device is required. Alternatively, run `python3 tests.py` directly. The regression suite uses isolated mock programs and executes shipped POSIX shell snippets against local fixtures, including the exact privileged wrapper through a POSIX shell with simulated root and sudo paths. Cold/running ADB daemon fixtures exercise an actual Bash output pipeline and verify it closes while a detached mock server is alive; a simulated ADB post-check also verifies release of the device-operation lock. The security fixtures exercise explicit consent, USB/serial gates, mocked fresh sessions, key filtering, listener/rule checks, backup/restore and password-record changes without changing any real host firewall or credentials. The real filesystem test runs automatically if `mkfs.ext4`, `e2fsck`, `resize2fs` and `guestfish` are installed, otherwise it is explicitly skipped. It checks a real normal shrink; a forced-minimum refusal and actual phone flashing still need separate integration verification. Synthetic tests simulate only the staging-space query inside their private mock environment, including insufficient-space rejection and the exact 12 GB boundary. They do not require 12 GB of free disk space; the production toolkit still does. Tests need a working PTY and enough actual temporary storage for their fixtures (allow about 3 GiB for synthetic tests; the real integration test and libguestfs appliance may need additional space). Set `TMPDIR` to a writable directory on a filesystem with sufficient capacity if needed. The real filesystem integration test uses actual tools and actual storage, not the synthetic capacity mock. Actual device and real filesystem tool integration must be verified on your laptop before trusting installation. Start with read-only checks. Official installation reference: https://bananarchy.top/guide.html (Method B, previously supplied guide); upstream Fastboot bootloader: https://github.com/msm8916-mainline/lk2nd. The live guide was not accessible during toolkit preparation.
+Optional: install ClamAV (`clamav`, with current signatures). Run the toolkit as your ordinary laptop user; configure your distribution's USB Fastboot permissions if necessary. Do not run the toolkit or untrusted image inspection as root. The toolkit requires at least 12 GB free in its state directory. Use only trusted ROMs and retain a previous working image and a personal-data backup.
+
+## Upgrade and compatibility
+
+Extract the complete `minibanana-toolkit/` folder alongside the old project. Launch `./minibanana-toolkit.sh`; `./bananarchy-toolkit.sh` is retained as a compatibility entry point. The OS itself is not renamed by this toolkit update: existing ROM filenames, image identity checks, remote status markers, helper paths and SSH keys remain valid. No OS rebuild or SSH patch is needed.
+
+If `guestfish` fails to start on Ubuntu due to an unreadable `/boot/vmlinuz-*`, use a private user-readable copy of the running kernel rather than relaxing the system kernel permissions:
+
+```sh
+mkdir -p ~/.local/share/guestfs
+sudo install -m 0600 -o "$(id -u)" -g "$(id -g)" \
+    "/boot/vmlinuz-$(uname -r)" ~/.local/share/guestfs/vmlinuz
+export SUPERMIN_KERNEL="$HOME/.local/share/guestfs/vmlinuz"
+export SUPERMIN_MODULES="/lib/modules/$(uname -r)"
+export SUPERMIN_KERNEL_VERSION="$(uname -r)"
+libguestfs-test-tool
+```
+
+Run the toolkit and tests in the same shell. Refresh the private copy and variables after changing kernels. The toolkit does not change system kernel permissions.
+
+## Installation
+
+Build the Minimal image with the public key corresponding to `~/.ssh/bananarchy-minimal`, using the Minimal project's existing `rebuild-minimal.sh` workflow. Use `bananarchy-minimal-nokia-argon.img` or a ZIP containing exactly one file of that name. The separate `boot-bananarchy-minimal-nokia-argon.img` is **not** the userdata image.
+
+Connect exactly one Argon in LK2nd Fastboot mode, then choose Detect, Prepare and Install in the menu, or use:
+
+```sh
+./minibanana-toolkit.sh detect
+./minibanana-toolkit.sh prepare /path/to/bananarchy-minimal-nokia-argon.img
+./minibanana-toolkit.sh install /path/to/completed/run-directory
+```
+
+Pass an independently trusted SHA-256 after the ROM path if available. The prepare action does not flash anything. It verifies the MBR layout, partition labels and filesystems, ARM/Argon boot identity, Minimal executable markers and hostname, and exports read-only filesystem archives via libguestfs. It records a hash manifest and heuristic findings. A larger image can be compacted only after the existing filesystem tree-preservation checks. Review findings before installing; hashes and heuristic scans do not prove authenticity or absence of malware. `prepare --no-clamav` explicitly skips antivirus, with a separate installation consent gate. The `check` command is offline and does not create an installable preparation receipt.
+
+Install revalidates the preparation receipt, candidate digest, serial and supported partition geometry. It prompts for confirmation, then uses only `fastboot -s SERIAL flash userdata IMAGE` and `fastboot -s SERIAL reboot`. No separate erase is needed. System, boot, bootloader, recovery, and factory/calibration partitions are never erased or flashed by this toolkit. **Flashing userdata replaces the existing OS and personal data in userdata.** The separate Clean option erases only userdata after confirmation; it may leave the phone unbootable and does not reboot. Clean is not necessary for an ordinary install.
+
+## USB SSH — no patch stage
+
+Minimal's existing builder installs the owner's public key and key-only root SSH policy. The toolkit does not install keys, change passwords, rewrite configuration, restart SSH, modify firewalls, or perform the original post-install hardening transaction. Configure policy changes in the OS builder instead.
+
+SSH uses the fixed USB destination `root@172.16.42.1:22` and defaults to `~/.ssh/bananarchy-minimal` (override with `MINIBANANA_SSH_KEY` or the legacy `BANANARCHY_SSH_KEY`, or choose an identity file at the prompt). Use the **private** key on the laptop, never upload or copy it to the phone. The toolkit uses its own per-run known_hosts and requires confirmation of a new host key; independently verify the fingerprint from the phone's local Terminal, e.g. `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. An SSH key mismatch must be investigated, not bypassed. A new clean image generates its own host keys. Repeat post checks reuse the installation's known_hosts; standalone diagnostics have new run directories.
+
+The read-only policy check uses `sshd -t` and `sshd -T -C` for the actual USB address and representative non-USB source/local addresses. It verifies root-only public-key login, password and keyboard-interactive disabled, forwarding disabled and the authorized_keys owner/mode. It checks that the USB IP is present on usb0. It does not prove physical interface isolation, firewall enforcement, active daemon configuration, or live negative login tests. Authorized key content is included in the offline/post-install manifest when present. The policy check prints no key contents.
+
+## Menu and commands
+
+| Menu | CLI action | Purpose |
+|---|---|---|
+| 0 | Interactive only | Exit |
+| 1 | `detect` | Identify one supported LK2nd Fastboot target |
+| 2 | `check ROM [SHA256]` | Offline inspection without preparing an installation |
+| 3 | `prepare [--no-clamav] ROM [SHA256]` | Device capacity check and preparation |
+| 4 | `clean` | Explicit userdata-only erase |
+| 5 | `install RUN_DIRECTORY` | Flash userdata, reboot, mandatory post checks |
+| 6 | `post RUN_DIRECTORY` | Repeat read-only verification |
+| 7 | `modem` | Read-only modem status; OFF is intentional, not a cellular test |
+| 8 | `health` | OpenRC, kernel and filesystem diagnostics |
+| 9 | `reboot` | Reboot from Fastboot |
+| 10 | `ssh-fastboot` | Confirm and request Fastboot using Minimal's existing reboot helper |
+| 11 | Interactive only | Copy most recent log to clipboard |
+| 12 | `ux` | TUI/keypad helpers, keypad mode, modem/sharing status, WLAN and USB link state |
+| 13 | `ssh_policy` | Verify baked SSH policy without applying changes |
+
+Clipboard copying uses xclip. Review device information before sharing logs. No ADB transport or legacy SSH patch is provided.
+
+## Verification and limitations
+
+New installations store private records under `${XDG_STATE_HOME:-$HOME/.local/state}/minibanana-toolkit/`. If the previous `bananarchy-minimal-toolkit/` directory already exists, the launcher and tests continue using it (even if the new directory also exists). This preserves existing absolute image paths, completed preparation receipts and the shared operation lock. Do not rename or move existing run directories; receipts include absolute paths. Records from the older full-ROM toolkit are not supported. Keep needed logs and remove obsolete run directories manually when no operation is in progress; image staging uses substantial storage. Post-install checks compare immutable-file hashes, inventory, kernel/health, Minimal helpers, and serial evidence. Generated Ed25519 host-key paths are expected additions. A confirmed mismatch fails the check; unavailable evidence remains incomplete. OFF modem status means telephony is intentionally untested; no modem is started by diagnostics. The post verdict remains incomplete even after successful listed checks because independent attestation, raw readback and offline filesystem checks on the installed device are unavailable. Full hardware verification, real WLAN sharing and actual Fastboot reboot remain separate tests.
+
+The toolkit is experimental, like the OS. Never rely on it for emergency communication. See `TEST-RESULTS.txt` for the actual local verification performed for this update.
+
+## Credits
+
+MiniBanana OS Toolkit is a renamed adaptation of the Bananarchy ROM Toolkit v1.3, targeting the Bananarchy Minimal profile derived from [Bananarchy](https://code.luxferre.top/luxferre/bananarchy). Existing upstream attribution remains intact; this rename does not change upstream licensing or imply upstream endorsement.

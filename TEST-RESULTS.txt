@@ -1,64 +1,18 @@
-Bananarchy ROM Toolkit v1.3 — reconciliation verification
+MiniBanana OS Toolkit — rebrand verification, 2026-12-15
 
-Source: bananarchy-toolkit-reconcile.zip, current repository plus backup.
-Restored the 38,737-byte newer phone-side security-hardening.sh exactly;
-kept current host integration, post_review.py, run-tests.sh and rom_inspect.py
-unchanged. Preserved hardlink and ClamAV fixes. Updated rollback fixtures,
-added three tests for PAM daemon selection, diagnostic listener ownership
-and mode/ownership preservation. 63 test methods in the reconciled suite.
+Current release (renamed toolkit):
+- Executed ./run-tests.sh as unprivileged user oai with system Python 3.13.5.
+- Shell syntax and Python compilation passed.
+- 61 tests discovered; 60 passed, 1 skipped, 0 failures/errors (63.638 seconds).
+- Real filesystem integration skipped: mkfs.ext4, e2fsck, resize2fs and guestfish are unavailable in this environment.
+- The three new rebrand tests passed: fresh state/compatibility launcher, legacy state/receipt tamper rejection, new SSH identity override.
+- Additional isolated checks passed: the previous Bananarchy Minimal toolkit created a preparation receipt, the renamed toolkit accepted it in a mocked install, and the new interactive menu displayed the renamed title and exited cleanly.
+- No physical Fastboot, SSH or phone testing performed. All such operations in regression tests were mocked.
+- rom_inspect.py and post_review.py are unchanged from the preceding Minimal toolkit update.
 
-Current verification:
-- Bash/POSIX syntax and Python compilation: passed.
-- SecurityPolicyTests: 10 passed; ArchiveTreeTests: 6 passed (0.436 s combined).
-- Three mocked ClamAV tests and verified-hardening inventory test: passed.
-- Existing resize-corruption test: invocation timed out before completion.
-- Interactive host consent/fresh-session test: root invocation rejected by
-  existing normal-user guard; retry as ordinary user exceeded execution limit.
-- Real filesystem test: explicitly skipped (required tools unavailable).
-- Full regression run, real ClamAV, physical device, reboot persistence,
-  actual SSH/nftables/OpenRC integration: not verified in this revision.
+Previous release (user's Ubuntu verification, 2026-12-15):
+- All 58 tests passed in 126.895 seconds, including real filesystem compaction, exported tree comparison and partition byte verification.
+- The host libguestfs startup issue was resolved by using a private readable kernel copy and SUPERMIN_KERNEL, SUPERMIN_MODULES and SUPERMIN_KERNEL_VERSION.
+- This is historical evidence for the preceding release, not a real filesystem test of the renamed release.
 
-Wi-Fi, timezone and modem mode functions are retained in the newer phone
-script, but are not exposed by the current host workflow. Their original
-host integration and tests were not supplied. No device changes performed.
-The completed toolkit flash record, matching boot serial, USB link,
-backing-device checks and explicit HARDEN-USB consent remain required.
-Manual flashing does not create the required record; no override was added.
-Keep other networks disconnected until actual security policy verification.
-Production readiness remains pending verification.
-
-Preparation/install separation — current revision
-Baseline: reconciled source supplied earlier, with user-reported 63/63
-passing on Ubuntu (101.746 s); that result applies to the prior revision.
-Current revision has 71 test methods, including eight new workflow tests.
-- Bash and POSIX syntax and Python compilation: passed.
-- Targeted suite: 24 passed (204.011 s), including all eight new workflow
-  tests, six hardlink tests and ten phone-side security fixture tests.
-- Additional noninteractive suite: 10 passed, one real filesystem test
-  skipped (123.140 s); includes existing ClamAV failure/limit handling,
-  storage guard and resize corruption checks.
-- Host subset: two passed (100.767 s), including image tamper rejection
-  and explicit hardening consent, fresh sessions and repeat post.
-- Across these three successful invocations: 30 distinct tests passed,
-  one explicitly skipped; no observed failures or errors. Not a full
-  71-test run. No real ClamAV or physical-device verification here.
-- No changes to security-hardening.sh, post_review.py or run-tests.sh.
-- Install requires a new-format completed prepare run directory. Older,
-  failed and check-only runs are not installable. An attempted write
-  consumes its preparation; repeat post remains available after success.
-- Explicitly skipped/unavailable antivirus is NOT SCANNED, not clean.
-  Existing known detections must be investigated, not dismissed.
-
-Host confirmation simplification — current revision
-Baseline: prepare/install separation, user-reported 71/71 tests passing
-on Ubuntu (127.444 s), before this confirmation change.
-- Host confirmation prompts now require y or Y; all other answers cancel
-  or skip the optional hardening stage. Warnings and verification gates
-  remain unchanged. Local phone recovery retains its existing token.
-- Bash/POSIX syntax and Python compilation passed.
-- Isolated actual confirmation functions with stubbed terminal input:
-  18 response/function cases passed, including empty and invalid input.
-- ArchiveTreeTests and SecurityPolicyTests: 16 passed (0.601 s).
-- Host interactive subset timed out during test_cancel_clean; no completed
-  result for that invocation. Full 73-test regression suite and physical
-  device verification remain pending. No phone changes performed.
+Remaining: rerun the full suite on the Ubuntu host with working libguestfs, then verify physical-device behavior. No production-readiness or hardware claim is made.

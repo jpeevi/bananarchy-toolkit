@@ -10,17 +10,22 @@ cd "$BASE"
 for c in python3 bash tee mktemp; do
   command -v "$c" >/dev/null || { echo "Missing dependency: $c" >&2; exit 1; }
 done
-STATE=${XDG_STATE_HOME:-$HOME/.local/state}/bananarchy-toolkit/test-logs
+STATE_ROOT=${XDG_STATE_HOME:-$HOME/.local/state}
+STATE=$STATE_ROOT/minibanana-toolkit
+if [[ -d $STATE_ROOT/bananarchy-minimal-toolkit ]]; then
+  STATE=$STATE_ROOT/bananarchy-minimal-toolkit
+fi
+STATE=$STATE/test-logs
 mkdir -p -- "$STATE"
 LOG=$(mktemp "$STATE/tests-$(date +%Y%m%d-%H%M%S)-XXXXXX.log")
 printf 'Test log: %s\n' "$LOG"
 run(){
-  printf 'Bananarchy toolkit v1.3 local tests\n'
+  printf 'MiniBanana OS Toolkit local tests\n'
   python3 --version || return 1
   printf '+ Shell syntax checks (host Bash and phone POSIX shell)\n'
+  bash -n minibanana-toolkit.sh || return 1
   bash -n bananarchy-toolkit.sh || return 1
   bash -n run-tests.sh || return 1
-  sh -n security-hardening.sh || return 1
   printf '+ Compile Python source (no bytecode written)\n'
   python3 - <<'PY' || return 1
 from pathlib import Path
