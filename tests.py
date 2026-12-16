@@ -96,7 +96,25 @@ if n=='ssh':
   bad=e.get('MOCK_HASH_FAIL') or e.get('MOCK_HASH_UNREADABLE')
   for l in sys.stdin: print(l.rstrip().split('  ',1)[1]+(': FAILED open or read' if e.get('MOCK_HASH_UNREADABLE') else ': FAILED' if e.get('MOCK_HASH_FAIL') else ': OK'))
   print('BANANARCHY_HASH_EXIT='+('1' if bad else '0'));sys.exit(1 if bad else 0)
- if 'tar -C /' in c:sys.stdout.buffer.write(pathlib.Path(e['MOCK_ROOT']).read_bytes());sys.exit(0)
+ if 'tar -C /' in c:
+  if 'ServerAliveCountMax=12' not in a or 'ServerAliveCountMax=2' in a or 'StrictHostKeyChecking=yes' not in a or 'StrictHostKeyChecking=ask' in a:sys.exit(97)
+  tries=sum('tar -C / -cf - etc usr/local' in l for l in pathlib.Path(e['MOCK_LOG']).read_text().splitlines())
+  data=pathlib.Path(e['MOCK_ROOT']).read_bytes()
+  mode=e.get('MOCK_ARCHIVE_MODE','')
+  if mode=='cancel':
+   sys.stdout.buffer.write(data[:600]);sys.stdout.buffer.flush()
+   pathlib.Path(e['MOCK_ARCHIVE_PID']).write_text(str(os.getpid()))
+   print('MOCK archive waiting',file=sys.stderr,flush=True);time.sleep(60)
+  if mode=='timeout' or (mode=='retry-timeout' and tries==1):
+   sys.stdout.buffer.write(data[:600]);print('Timeout, server 172.16.42.1 not responding.',file=sys.stderr);sys.exit(255)
+  if mode=='truncated' or (mode=='retry-truncated' and tries==1):
+   import tarfile
+   with tarfile.open(e['MOCK_ROOT']) as t:
+    for m in t:pass
+    data=data[:t.offset]
+  if mode=='corrupt-tail':data=data+b'x'*512
+  if mode=='permission':sys.stdout.buffer.write(data[:600]);sys.exit(1)
+  sys.stdout.buffer.write(data);sys.exit(0)
  if 'find "$p"' in c:print('/etc/init.d/test');sys.exit(0)
  if 'dmesg' in c:
   if e.get('MOCK_NO_SUDO'):print('sudo: a password is required');sys.exit(1)
@@ -144,7 +162,10 @@ class ToolkitTests(unittest.TestCase):
                 if not b:break
                 data+=b
                 while pos<len(replies) and replies[pos][0].encode() in data:
-                    reply=replies[pos][1];os.write(fd,b'\x03' if reply=='\x03' else (reply+'\n').encode());pos+=1
+                    reply=replies[pos][1]
+                    if callable(reply):reply(pid)
+                    else:os.write(fd,b'\x03' if reply=='\x03' else (reply+'\n').encode())
+                    pos+=1
             ended,st=os.waitpid(pid,os.WNOHANG)
             if ended:
                 status=os.waitstatus_to_exitcode(st)
@@ -384,6 +405,52 @@ class ToolkitTests(unittest.TestCase):
     r=self.invoke('check',self.rom,self.sha);self.assertEqual(r.returncode,0,r.stdout)
     run=next((self.p/'state'/'minibanana-toolkit').glob('run-*'))
     r=self.invoke('post',run);self.assertEqual(r.returncode,1,r.stdout);self.assertIn('No completed flash record',r.stdout);self.assertNotIn('ssh ',self.commands())
+ def post_archive_fixture(self,mode=''):
+    args=self.install_args();run=args[1]
+    rc,out=self.interactive(args,self.install_replies(),{'MOCK_ARCHIVE_MODE':mode})
+    self.assertEqual(rc,2,out);self.assertIn('Manifest comparison passed',out)
+    self.assertIn('PASS: baked SSH policy',out)
+    self.assertFalse(list(run.glob('post-config*.tar')))
+    commands=self.commands().splitlines()
+    transfers=[line for line in commands if 'tar -C / -cf - etc usr/local' in line]
+    self.assertTrue(transfers)
+    for line in transfers:
+        self.assertIn('ServerAliveCountMax=12',line);self.assertIn('StrictHostKeyChecking=yes',line)
+        self.assertIn('ForwardAgent=no',line);self.assertIn('PasswordAuthentication=no',line)
+        self.assertIn('UserKnownHostsFile='+str(run/'known_hosts'),line)
+    normal=[line for line in commands if line.startswith('ssh ') and line not in transfers]
+    self.assertTrue(normal);self.assertTrue(all('ServerAliveCountMax=2' in line for line in normal))
+    self.assertEqual(self.commands().count('flash userdata'),1)
+    return out,len(transfers)
+ def test_post_archive_success(self):
+    out,n=self.post_archive_fixture();self.assertEqual(n,1);self.assertIn('Live readable-file heuristic findings:',out)
+ def test_post_archive_recovers_timeout(self):
+    out,n=self.post_archive_fixture('retry-timeout');self.assertEqual(n,2);self.assertIn('transfer failed (exit 255)',out);self.assertIn('Live readable-file heuristic findings:',out)
+ def test_post_archive_recovers_missing_terminator(self):
+    out,n=self.post_archive_fixture('retry-truncated');self.assertEqual(n,2);self.assertIn('tar is truncated or invalid',out);self.assertIn('Live readable-file heuristic findings:',out)
+ def test_post_archive_persistent_failures(self):
+    for mode,n in (('timeout',3),('truncated',3),('corrupt-tail',3),('permission',1)):
+        with self.subTest(mode=mode):
+            if self.log.exists():self.log.unlink()
+            out,attempts=self.post_archive_fixture(mode);self.assertEqual(attempts,n)
+            self.assertIn('no partial archive scanned',out);self.assertNotIn('Live readable-file heuristic findings:',out)
+            self.assertIn('additional incomplete/review=1',out)
+ def post_archive_cancel_fixture(self,reply,expected):
+    args=self.install_args();run=args[1];childfile=self.p/'archive-pid'
+    rc,out=self.interactive(args,self.install_replies()+[('MOCK archive waiting',reply)],{'MOCK_ARCHIVE_MODE':'cancel','MOCK_ARCHIVE_PID':str(childfile)},limit=60)
+    self.assertEqual(rc,expected,out);self.assertIn('Cancelled',out)
+    self.assertIn('Resume read-only verification',out)
+    self.assertEqual(self.commands().count('tar -C / -cf - etc usr/local'),1)
+    self.assertEqual(self.commands().count('flash userdata'),1)
+    self.assertFalse(list(run.glob('post-config*.tar')));self.assert_lock_released()
+    self.assertTrue((run/'flashed-serial').exists());self.assertNotIn('Live readable-file heuristic findings:',out)
+    self.assertTrue(any('MOCK archive waiting' in f.read_text() and 'Cancelled' in f.read_text() for f in run.glob('log-*.txt')))
+    self.assertTrue(childfile.exists())
+    self.assertFalse((pathlib.Path('/proc')/childfile.read_text()).exists(),'archive SSH subprocess still present')
+ def test_post_archive_cancel(self):
+    self.post_archive_cancel_fixture('\x03',130)
+ def test_post_archive_sigterm(self):
+    self.post_archive_cancel_fixture(lambda pid:os.kill(pid,signal.SIGTERM),143)
  def test_post_hash_mismatch(self):
     rc,out=self.interactive(self.install_args(),self.install_replies(),{'MOCK_HASH_FAIL':'1'});self.assertEqual(rc,1,out);self.assertIn('VERDICT: FAILED',out)
  def test_post_hash_unreadable(self):

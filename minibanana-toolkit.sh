@@ -22,7 +22,7 @@ ask(){ IFS= read -r -p "$1" REPLY </dev/tty || die 'Interactive terminal require
 ask_yes(){ ask "$1 [y/N]: "; [[ $REPLY == y || $REPLY == Y ]]; }
 confirm(){ ask_yes "$1" || die 'Cancelled; no further changes'; }
 # Foreground terminal interrupts reach SSH, timeout and the launcher together.
-critical=0; pending_signal=0; active_pid=
+critical=0; pending_signal=0; active_pid=; archive_tmp=
 cancel(){
  local rc=$1
  if (( critical )); then
@@ -35,6 +35,7 @@ cancel(){
    kill -TERM "$active_pid" 2>/dev/null || :
    wait "$active_pid" 2>/dev/null || :
  fi
+ if [[ -n $archive_tmp ]]; then rm -f -- "$archive_tmp"; fi
  say 'Cancelled; no further device changes. Existing logs and receipts retained.' >&2
  if [[ -n ${RUN:-} && -s $RUN/flashed-serial ]]; then
    printf 'Resume read-only verification after boot: %q post %q\n' "$SELF" "$RUN" >&2
@@ -192,6 +193,80 @@ remote_setup(){
  REMOTE=(ssh -F /dev/null -T -o IdentitiesOnly=yes -i "$key" -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o "StrictHostKeyChecking=$trust" -o GlobalKnownHostsFile=/dev/null -o ForwardAgent=no -o ClearAllForwardings=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o "UserKnownHostsFile=$RUN/known_hosts" -p 22 root@172.16.42.1)
 }
 remote(){ timeout --foreground --kill-after=5s 600 "${REMOTE[@]}" "$@"; }
+# Only the read-only config transfer gets longer keepalive tolerance.
+# Retain the command deadline and pin the already accepted host key.
+archive_remote(){
+ local destination=$1 rc=0
+ local -a args=("${REMOTE[@]}")
+ local i
+ for i in "${!args[@]}"; do
+   case "${args[i]}" in
+     ServerAliveCountMax=2) args[i]=ServerAliveCountMax=12;;
+     StrictHostKeyChecking=ask) args[i]=StrictHostKeyChecking=yes;;
+   esac
+ done
+ # Redirect only the child, not this function: a signal trap exiting a
+ # redirected function can retain Bash's saved log-pipe descriptor while
+ # the EXIT trap waits for tee to see EOF. Track the timeout process so
+ # direct launcher signals terminate the transfer as well as Ctrl+C.
+ env --default-signal=INT,QUIT timeout --foreground --kill-after=5s 600 "${args[@]}" 'tar -C / -cf - etc usr/local' <&0 > "$destination" &
+ active_pid=$!
+ wait "$active_pid" || rc=$?
+ active_pid=
+ return "$rc"
+}
+# Tar readers may accept EOF or a damaged header after valid entries.
+# Require both end markers at the next expected header and zero padding.
+archive_complete(){
+ python3 - "$1" <<'PYARCHIVE'
+import sys, tarfile
+try:
+    with open(sys.argv[1], 'rb') as f, tarfile.open(fileobj=f, mode='r:') as t:
+        count = 0
+        for member in t:
+            count += 1
+            if count > 500000:
+                raise ValueError('member limit')
+        f.seek(t.offset)
+        if not count or f.read(1024) != bytes(1024):
+            raise ValueError('missing tar end markers')
+        while True:
+            data = f.read(65536)
+            if not data:
+                break
+            if any(data):
+                raise ValueError('nonzero trailing data')
+        if f.tell() % 512:
+            raise ValueError('incomplete tar block')
+except (OSError, tarfile.TarError, ValueError, OverflowError):
+    print('INCOMPLETE: live security tar is truncated or invalid', file=sys.stderr)
+    sys.exit(1)
+PYARCHIVE
+}
+collect_security_archive(){
+ local attempt rc
+ archive_tmp=$(mktemp "$RUN/post-config.XXXXXX.tar") || return 1
+ for attempt in 1 2 3; do
+   say "Live security archive: attempt $attempt/3 (120-second SSH keepalive tolerance)."
+   rc=0
+   archive_remote "$archive_tmp" || rc=$?
+   if (( rc == 130 || rc == 143 )); then cancel "$rc"; fi
+   if (( rc == 0 )); then
+     if archive_complete "$archive_tmp"; then
+       say 'Live security archive transfer complete.'
+       return 0
+     fi
+   else
+     say "Live security archive transfer failed (exit $rc)."
+     # Non-transport tar failures, e.g. unreadable files, are not retried.
+     if (( rc != 255 && rc != 124 && rc != 137 )); then break; fi
+   fi
+   if (( attempt < 3 )); then say 'Retrying read-only archive transfer from the beginning.'; fi
+ done
+ rm -f -- "$archive_tmp"; archive_tmp=
+ say 'INCOMPLETE: live security archive unavailable; no partial archive scanned.'
+ return 1
+}
 identity_live(){
  local compatible
  compatible=$(remote 'tr "\000" "\n" </proc/device-tree/compatible 2>/dev/null || tr "\000" "\n" </sys/firmware/devicetree/base/compatible 2>/dev/null') || return 1
@@ -474,14 +549,12 @@ post(){
  elif [[ $rc == 0 && $hr == 0 ]] && grep -Fxq 'BANANARCHY_HASH_EXIT=0' "$RUN/post-hashes.txt"; then say 'Manifest comparison passed'
  else say 'INCOMPLETE: privileged hash access or transport unavailable/incomplete'; incomplete=1; fi
  say 'Checking for unexpected startup/security files (readable paths only).'
- if remote 'tar -C / -cf - etc usr/local' > "$RUN/post-config.tar"; then
-   if ! python3 "$BASE/rom_inspect.py" scan-live "$RUN/post-config.tar" --startup-baseline "$RUN/startup-paths.txt"; then incomplete=1; fi
+ if collect_security_archive; then
+   if ! python3 "$BASE/rom_inspect.py" scan-live "$archive_tmp" --startup-baseline "$RUN/startup-paths.txt"; then incomplete=1; fi
+   rm -f -- "$archive_tmp"; archive_tmp=
  else
-   say 'Live security archive incomplete (permissions or transport); attempting scan of available entries.'
-   python3 "$BASE/rom_inspect.py" scan-live "$RUN/post-config.tar" --startup-baseline "$RUN/startup-paths.txt" || true
    incomplete=1
  fi
- rm -f -- "$RUN/post-config.tar"
  say 'Read-only verification of SSH policy baked into the ROM; no patching.'
  rc=0; ssh_policy || rc=$?; case "$rc" in 1) failed=1;; 0) ;; *) incomplete=1;; esac
  rc=0; ux || rc=$?; if (( rc != 0 )); then say 'INCOMPLETE: TUI/connectivity diagnostics'; incomplete=1; fi
