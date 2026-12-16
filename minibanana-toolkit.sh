@@ -69,7 +69,7 @@ finish_critical(){
 # Never run untrusted-image parsing or SSH with host root privileges.
 [[ $EUID != 0 ]] || die 'Run as your normal laptop user, not sudo/root.'
 usage(){ cat <<'EOF'
-Usage: ./minibanana-toolkit.sh [menu|detect|check ROM [SHA256]|prepare [--no-clamav] ROM [SHA256]|install RUN_DIRECTORY|clean|post RUN_DIRECTORY|modem|health|ux|ssh_policy|reboot|ssh-fastboot]
+Usage: ./minibanana-toolkit.sh [menu|detect|check ROM [SHA256]|prepare [--no-clamav] ROM [SHA256]|install RUN_DIRECTORY|clean|post RUN_DIRECTORY|modem|health|ux|ssh_policy|date-time RUN_DIRECTORY [TIMEZONE]|reboot|ssh-fastboot]
 Default: interactive menu, verbose logging. Use a trusted publisher checksum when available.
 Supported: Nokia 8110 4G (Argon), MiniBanana OS and legacy Bananarchy Minimal MBR images, installed LK2nd.
 EOF
@@ -182,12 +182,14 @@ verify_image(){ local now; now=$(sha256sum -- "$IMAGE"); [[ ${now%% *} == "$EXPE
 # SSH only: the image already includes the owner's public key and policy.
 remote_setup(){
  need ssh
+ local trust=ask
+ [[ ${1:-} != strict ]] || trust=yes
  local key=${MINIBANANA_SSH_KEY:-${BANANARCHY_SSH_KEY:-$HOME/.ssh/bananarchy-minimal}}
  ask "SSH identity file [$key]: "; key=${REPLY:-$key}; key=${key/#\~/$HOME}
  [[ -f $key && -r $key ]] || die 'SSH identity file missing or unreadable'
  say 'Verify the phone SSH fingerprint before accepting it (Device status > SSH fingerprint on supported images). Clean installs generate new host keys.'
  say 'SSH may ask for host-key confirmation or a private-key passphrase. Ctrl+C cancels verification.'
- REMOTE=(ssh -F /dev/null -T -o IdentitiesOnly=yes -i "$key" -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o StrictHostKeyChecking=ask -o GlobalKnownHostsFile=/dev/null -o ForwardAgent=no -o ClearAllForwardings=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o "UserKnownHostsFile=$RUN/known_hosts" -p 22 root@172.16.42.1)
+ REMOTE=(ssh -F /dev/null -T -o IdentitiesOnly=yes -i "$key" -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o "StrictHostKeyChecking=$trust" -o GlobalKnownHostsFile=/dev/null -o ForwardAgent=no -o ClearAllForwardings=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o "UserKnownHostsFile=$RUN/known_hosts" -p 22 root@172.16.42.1)
 }
 remote(){ timeout --foreground --kill-after=5s 600 "${REMOTE[@]}" "$@"; }
 identity_live(){
@@ -249,6 +251,66 @@ serial_binding(){
    if [[ $value == "$recorded" ]]; then matched=1; else conflict=1; fi
  done <<<"$evidence"
  ((matched && ! conflict)) || return 2
+}
+# An explicit, confirmed clock change, separate from read-only diagnostics.
+date_time_script(){ cat <<'SH'
+set -e
+[ "$(id -u)" = 0 ] || exit 2
+case "$epoch" in ''|*[!0-9]*) exit 2;; esac
+# Stage and verify the exact laptop TZif data before changing the clock.
+tmp=$(mktemp /etc/.localtime.XXXXXX)
+trap 'rm -f -- "$tmp"' EXIT
+trap 'exit 2' HUP INT TERM
+head -c 1048577 > "$tmp"
+[ "$(wc -c < "$tmp")" -le 1048576 ] && [ "$(head -c 4 "$tmp")" = TZif ] || exit 2
+actual=$(sha256sum "$tmp")
+[ "${actual%% *}" = "$zonehash" ] || exit 2
+chmod 0644 "$tmp"
+date -u -s "@$epoch" >/dev/null
+# A failure after setting the clock is a partial change, not success.
+mv -fT -- "$tmp" /etc/localtime
+unset TZ
+actual=$(sha256sum /etc/localtime)
+[ "${actual%% *}" = "$zonehash" ] || exit 2
+result=$(date '+%s %z')
+printf 'CLOCK_RESULT=%s\n' "$result"
+SH
+}
+date_time(){
+ local zone=${1:-} zonefile=/etc/localtime label='laptop system timezone' recorded live epoch zonehash result now reported offset expected
+ need date head sha256sum ssh
+ [[ -s $RUN/flashed-serial && -s $RUN/flashed-serialno && -s $RUN/known_hosts && ! -L $RUN/known_hosts ]] || die 'Completed flash, bootloader serialno and trusted run known_hosts required; complete post verification first'
+ IFS= read -r recorded < "$RUN/flashed-serialno"
+ valid_serial "$recorded" || die 'Invalid recorded bootloader serialno'
+ if [[ -n $zone ]]; then
+   [[ $zone =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] || die 'Invalid timezone name'
+   zonefile=/usr/share/zoneinfo/$zone; label=$zone
+ fi
+ python3 - "$zonefile" <<'PYZONE' || die 'Timezone data unavailable or invalid on laptop'
+import os, sys, zoneinfo
+with open(sys.argv[1], 'rb') as f:
+    if not 0 < os.fstat(f.fileno()).st_size <= 1048576: sys.exit(1)
+    zoneinfo.ZoneInfo.from_file(f)
+PYZONE
+ zonehash=$(sha256sum -- "$zonefile"); zonehash=${zonehash%% *}
+ remote_setup strict
+ identity_live || die 'Live target not verified'
+ live=$(remote "$(serial_script)") || die 'Live serial evidence unavailable'
+ serial_binding "$recorded" "$live" || die 'Flashed-device binding unproven; no clock change'
+ remote "$(backing_script)" || die 'Internal userdata backing not verified; no clock change'
+ say "Laptop time ($label): $(TZ=":$zonefile" date '+%Y-%m-%d %H:%M:%S %Z %z')"
+ say 'This changes the running phone clock and /etc/localtime only. Verify your laptop clock is correct.'
+ confirm 'Synchronize phone date and time?'
+ epoch=$(date +%s); [[ $epoch =~ ^[0-9]+$ ]] || die 'Invalid laptop timestamp'
+ result=$(remote "epoch=$epoch; zonehash=$zonehash; $(date_time_script)" < "$zonefile") || die 'Clock synchronization failed or interrupted; time or timezone may have changed; verify before retrying'
+ now=$(date +%s)
+ [[ $result =~ ^CLOCK_RESULT=([0-9]+)\ ([+-][0-9]{4})$ ]] || die 'Clock change could not be verified'
+ reported=${BASH_REMATCH[1]}; offset=${BASH_REMATCH[2]}
+ [[ ${#reported} -le 12 ]] || die 'Invalid phone timestamp'
+ expected=$(TZ=":$zonefile" date -d "@$reported" +%z) || die 'Cannot verify timezone offset'
+ [[ $offset == "$expected" ]] && (( reported >= epoch-2 && reported <= now+2 && now-reported <= 10 )) || die 'Clock or timezone verification failed; check phone and retry'
+ say "Phone date and time verified: $(TZ=":$zonefile" date -d "@$reported" '+%Y-%m-%d %H:%M:%S %Z %z')"
+ say 'Clock synchronized. Persistence across reboot is not verified.'
 }
 # Only execute read-only fixed commands as root on the phone. Never escalate on the host.
 # If the user has no passwordless sudo, report missing evidence rather than prompting for a password in a data stream.
@@ -505,6 +567,7 @@ MINIBANANA OS TOOLKIT — verbose mode
 11 Copy most recent log to clipboard
 12 TUI, keypad and WLAN diagnostics
 13 Verify baked SSH policy (read-only)
+14 Date and time (synchronize over verified USB SSH)
  0 Exit
 EOF
  ask 'Select: '; n=$REPLY
@@ -519,6 +582,7 @@ EOF
  7) "$SELF" modem || true;; 8) "$SELF" health || true;; 9) "$SELF" reboot || true;; 10) "$SELF" ssh-fastboot || true;;
  11) if command -v xclip >/dev/null && [[ -f $STATE/latest-log ]]; then dir=$(cat "$STATE/latest-log"); say 'Logs may contain private device details; review before sharing.'; xclip -selection clipboard < "$dir" || true; else say 'xclip or log unavailable'; fi;;
  12) "$SELF" ux || true;; 13) "$SELF" ssh_policy || true;;
+ 14) ask 'Completed installation run directory: '; dir=$REPLY; dir=${dir/#\~/$HOME}; ask 'Timezone (blank = laptop system timezone): '; if [[ -n $REPLY ]]; then "$SELF" date-time "$dir" "$REPLY" || true; else "$SELF" date-time "$dir" || true; fi;;
  0) return;; *) say 'Invalid selection';;
  esac
  done
@@ -527,11 +591,11 @@ main(){
  local action=${1:-menu}; shift || true
  case "$action" in menu) menu; return;; -h|--help|help) usage; return;; esac
  need python3 timeout sha256sum setsid
- if [[ $action == prepare || $action == install || $action == clean || $action == reboot || $action == ssh-fastboot || $action == post ]]; then
+ if [[ $action == prepare || $action == install || $action == clean || $action == reboot || $action == ssh-fastboot || $action == post || $action == date-time ]]; then
    need flock; exec 9>"$STATE/device.lock"; flock -n 9 || die 'Another device operation is running'
  fi
- if [[ $action == post || $action == install ]]; then
-   [[ $# == 1 ]] || die 'Supply run directory'; RUN=$(realpath -- "$1"); [[ $(dirname -- "$RUN") == "$STATE" && ${RUN##*/} == run-* && -d $RUN ]] || die 'Use an existing toolkit run directory'
+ if [[ $action == post || $action == install || $action == date-time ]]; then
+   [[ $# == 1 || ( $action == date-time && $# == 2 ) ]] || die 'Supply run directory'; RUN=$(realpath -- "$1"); [[ $(dirname -- "$RUN") == "$STATE" && ${RUN##*/} == run-* && -d $RUN ]] || die 'Use an existing toolkit run directory'
  else new_run; fi
  local logfile; logfile=$(mktemp "$RUN/log-XXXXXX.txt"); printf '%s\n' "$logfile" > "$STATE/latest-log"
  exec 3>&1 4>&2
@@ -550,6 +614,7 @@ main(){
  install) install;;
  clean) clean;;
  post) post;;
+ date-time) date_time "${2:-}";;
  modem|health|ux|ssh_policy) remote_setup; identity_live || die 'Live target not verified'; "$action";;
  reboot) identify; confirm "Reboot device $SERIAL?"; cmd "${FB[@]}" reboot;;
  ssh-fastboot) remote_setup; identity_live || die 'Live Minimal target not verified'; confirm 'Reboot connected Minimal phone to Fastboot?'; remote '/usr/local/sbin/minimal-reboot fastboot';;

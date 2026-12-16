@@ -75,6 +75,11 @@ The read-only policy check uses `sshd -t` and `sshd -T -C` for the actual USB ad
 | 11 | Interactive only | Copy most recent log to clipboard |
 | 12 | `ux` | TUI/keypad helpers, keypad mode, modem/sharing status, WLAN and USB link state |
 | 13 | `ssh_policy` | Verify baked SSH policy without applying changes |
+| 14 | `date-time RUN_DIRECTORY [TIMEZONE]` | Confirm and synchronize the phone clock and timezone |
+
+### Date and time
+
+With the phone booted and connected over USB, use option 14 or `./minibanana-toolkit.sh date-time RUN_DIRECTORY Asia/Kolkata`. Omit the timezone to copy the laptop system timezone. This requires a completed installation receipt with matching live boot serial evidence, internal userdata backing and an already verified per-run SSH host key (strict checking; no new-key acceptance). Confirm that the laptop clock is correct before approving. The action sets the running clock and replaces `/etc/localtime` with verified TZif data from the laptop; it does not install packages, change SSH policy, touch other partitions or reboot. It verifies the resulting UTC offset and reported clock against the laptop. A failure during the operation can leave the clock or timezone changed; check and retry if necessary. Clock persistence after reboot is not guaranteed, and no hardware RTC is written.
 
 ### Cancellation and resuming verification
 

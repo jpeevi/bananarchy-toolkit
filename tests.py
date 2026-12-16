@@ -22,7 +22,7 @@ def image(path,root_mib=8):
             s=bytearray(1024); struct.pack_into('<I',s,4,n*512//4096); struct.pack_into('<I',s,24,2); s[56:58]=b'\x53\xef'; s[120:120+len(label)]=label; f.seek(start*512+1024); f.write(s)
 
 MOCK=r'''#!/usr/bin/env python3
-import os,sys,pathlib,shutil,struct,subprocess,time,signal
+import os,sys,pathlib,shutil,struct,subprocess,time,signal,hashlib,io
 n=pathlib.Path(sys.argv[0]).name; a=sys.argv[1:]; e=os.environ
 with open(e['MOCK_LOG'],'a') as f:f.write(n+' '+ ' '.join(a)+'\n')
 if n=='df':
@@ -66,6 +66,16 @@ if n=='clamscan':
 if n=='ssh':
  c=a[-1]
  if subprocess.run(['sh','-n','-c',c]).returncode:sys.exit(96)
+ if e.get('MOCK_CLOCK_HOST_FAIL') and 'StrictHostKeyChecking=yes' in a:sys.exit(255)
+ if c.startswith('epoch='):
+  if 'StrictHostKeyChecking=yes' not in a:sys.exit(97)
+  if e.get('MOCK_CLOCK_FAIL'):sys.exit(1)
+  data=sys.stdin.buffer.read()
+  import re, datetime, zoneinfo
+  m=re.match(r'epoch=([0-9]+); zonehash=([a-f0-9]{64});',c)
+  if not m or hashlib.sha256(data).hexdigest()!=m[2]:sys.exit(97)
+  stamp=int(m[1]); offset=datetime.datetime.fromtimestamp(stamp,zoneinfo.ZoneInfo.from_file(io.BytesIO(data))).strftime('%z')
+  print('CLOCK_RESULT='+str(stamp-int(e.get('MOCK_CLOCK_SKEW','0')))+' '+e.get('MOCK_CLOCK_OFFSET',offset));sys.exit(0)
  if 'BANANARCHY_SSH_POLICY=0' in c:
   if e.get('MOCK_POLICY_FAIL'):print('FAIL: SSH policy: passwordauthentication no');sys.exit(1)
   if e.get('MOCK_POLICY_INCOMPLETE'):sys.exit(2)
@@ -78,9 +88,9 @@ if n=='ssh':
   if e.get('MOCK_SSH_PROMPT'):
    with open('/dev/tty','w') as tty:tty.write('MOCK SSH host-key prompt: ');tty.flush()
    with open('/dev/tty','r') as tty:tty.readline()
-  print('nokia,argon');sys.exit(0)
+  print('nokia,beetle' if e.get('MOCK_CLOCK_WRONG') else 'nokia,argon');sys.exit(0)
  if 'cat /etc/os-release' in c:print('ID="bananarchy"\nVERSION_ID="a1205"\narmv7l');sys.exit(0)
- if 'Backing:' in c:print('Backing: /dev/mmcblk0p39');sys.exit(0)
+ if 'Backing:' in c:print('Backing: /dev/mmcblk0p39');sys.exit(1 if e.get('MOCK_CLOCK_BACKING_FAIL') else 0)
  if 'sha256sum -c' in c:
   if e.get('MOCK_NO_SUDO'):print('sudo: a password is required',file=sys.stderr);sys.exit(1)
   bad=e.get('MOCK_HASH_FAIL') or e.get('MOCK_HASH_UNREADABLE')
@@ -441,6 +451,46 @@ class ToolkitTests(unittest.TestCase):
     prompts=[('SSH identity file',''),('Reboot connected Minimal phone to Fastboot?','')]
     rc,out=self.interactive(['ssh-fastboot'],prompts);self.assertEqual(rc,1,out);self.assertNotIn('/usr/local/sbin/minimal-reboot fastboot',self.commands())
     prompts[-1]=(prompts[-1][0],'y');rc,out=self.interactive(['ssh-fastboot'],prompts);self.assertEqual(rc,0,out);self.assertIn('/usr/local/sbin/minimal-reboot fastboot',self.commands())
+ def clock_run(self):
+    run=self.p/'state'/'minibanana-toolkit'/'run-clock';run.mkdir(parents=True)
+    (run/'flashed-serial').write_text('TESTSERIAL\n');(run/'flashed-serialno').write_text('BOOT123\n');(run/'known_hosts').write_text('synthetic trusted key fixture\n')
+    return run
+ def test_date_time_sync(self):
+    run=self.clock_run()
+    for zone in ([],['Asia/Kolkata']):
+        rc,out=self.interactive(['date-time',run,*zone],[('SSH identity file',''),('Synchronize phone date and time?','y')],limit=20)
+        self.assertEqual(rc,0,out);self.assertIn('Clock synchronized.',out)
+        if zone:self.assertIn('+0530',out)
+    self.assertIn('StrictHostKeyChecking=yes',self.commands());self.assertNotIn('StrictHostKeyChecking=ask',self.commands());self.assert_no_writes();self.assert_lock_released()
+ def test_date_time_refuses_unverified_target(self):
+    run=self.clock_run()
+    for extra in ({'MOCK_CLOCK_WRONG':'1'},{'MOCK_LIVE_EVIDENCE':'dt=OTHER'},{'MOCK_LIVE_EVIDENCE':''},{'MOCK_CLOCK_HOST_FAIL':'1'},{'MOCK_CLOCK_BACKING_FAIL':'1'}):
+        self.log.unlink(missing_ok=True)
+        rc,out=self.interactive(['date-time',run,'Asia/Kolkata'],[('SSH identity file','')],extra,limit=20)
+        self.assertEqual(rc,1,out);self.assertNotIn('epoch=',self.commands());self.assert_lock_released()
+    (run/'known_hosts').unlink();r=self.invoke('date-time',run,'Asia/Kolkata');self.assertEqual(r.returncode,1,r.stdout);self.assertIn('trusted run known_hosts required',r.stdout)
+    self.assert_no_writes()
+ def test_date_time_confirmation_and_failure(self):
+    run=self.clock_run();args=['date-time',run,'Asia/Kolkata']
+    rc,out=self.interactive(args,[('SSH identity file',''),('Synchronize phone date and time?','n')],limit=20);self.assertEqual(rc,1,out);self.assertNotIn('epoch=',self.commands())
+    for extra in ({'MOCK_CLOCK_FAIL':'1'},{'MOCK_CLOCK_OFFSET':'+0000'},{'MOCK_CLOCK_SKEW':'120'}):
+        rc,out=self.interactive(args,[('SSH identity file',''),('Synchronize phone date and time?','y')],extra,limit=20);self.assertEqual(rc,1,out);self.assertNotIn('Clock synchronized.',out)
+    r=self.invoke('date-time',run,'../etc/passwd');self.assertEqual(r.returncode,1,r.stdout);self.assertIn('Invalid timezone name',r.stdout)
+    self.assert_no_writes();self.assert_lock_released()
+ def test_date_time_remote_actual_shell(self):
+    script=(BASE/'minibanana-toolkit.sh').read_text().split("date_time_script(){ cat <<'SH'\n",1)[1].split('\nSH\n',1)[0]
+    etc=self.p/'etc';etc.mkdir();local=etc/'localtime';local.write_bytes(b'original')
+    script=script.replace('/etc/.localtime.',str(etc/'.localtime.')).replace('/etc/localtime',str(local))
+    for name,body in {'id':'echo 0','date': 'case "$1" in -u) [ "$2" = -s ] && [ "$3" = @1797350000 ] || exit 97; [ "${CLOCK_FAIL:-0}" = 0 ] || exit 1; echo changed >> "$CLOCK_LOG";; *) echo "1797350000 +0530";; esac'}.items():
+        f=self.bin/name;f.write_text('#!/bin/sh\n'+body+'\n');f.chmod(0o755)
+    data=pathlib.Path('/usr/share/zoneinfo/Asia/Kolkata').read_bytes();log=self.p/'clock-log';prefix='epoch=1797350000; zonehash='+hashlib.sha256(data).hexdigest()+'; '
+    for payload,fail in ((b'bad',0),(data+b'x',0),(data,1),(data,0)):
+        r=subprocess.run(['sh','-c',prefix+script],input=payload,capture_output=True,env={**self.env,'CLOCK_LOG':str(log),'CLOCK_FAIL':str(fail)})
+        if payload!=data or fail:
+            self.assertNotEqual(r.returncode,0,r.stdout+r.stderr);self.assertEqual(local.read_bytes(),b'original');self.assertFalse(log.exists())
+        else:
+            self.assertEqual(r.returncode,0,r.stdout+r.stderr);self.assertEqual(local.read_bytes(),data);self.assertEqual(local.stat().st_mode&0o777,0o644);self.assertIn(b'CLOCK_RESULT=1797350000 +0530',r.stdout)
+        self.assertFalse(list(etc.glob('.localtime.*')))
  def test_effective_ssh_policy_actual_shell(self):
     script=(BASE/'minibanana-toolkit.sh').read_text().split("ssh_policy_script(){ cat <<'SH'\n",1)[1].split('\nSH\n',1)[0]
     keydir=self.p/'keys';keydir.mkdir();(keydir/'authorized_keys').write_text('fixture public key\n')
